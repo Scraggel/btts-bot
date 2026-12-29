@@ -1,1125 +1,363 @@
 """
-Over 2.5 Goals Analysis Engine
--------------------------------
-Scans fixtures for two signals across 13 leagues using per-league
-parameters derived from a 3-season backtest.
+Over 2.5 goals engine, plus the data and date helpers shared with btts_analysis.py.
 
-  Signal 1 (S1) — Leaky Home
-    Gate: home team avg goals conceded per home game >= threshold
-    Flags: home overs rate, away overs rate, home avg total goals,
-           home leaky-dominant rate, away avg goals scored on road
-    Minimum flags required: 3 by default, some leagues require 4
-    Odds floor: O2.5 market odds >= league minimum (where applicable)
+Every fixture is checked against three independent signals:
+  S1 Leaky Home   home side concedes enough, plus a minimum number of supporting flags
+  S2 Strong Away  away side scores and goes over, home side concedes (all three needed)
+  S3 BTTS Form    both sides' BTTS rates multiplied together, plus a home odds minimum
 
-  Signal 2 (S2) — Strong Away
-    Three hard thresholds must ALL be met simultaneously:
-      - Away team avg goals scored per away game >= threshold
-      - Away team overs rate on road >= threshold
-      - Home team avg goals conceded at home >= threshold
-    Plus odds floor where applicable.
+A match is reported once, listing every signal it triggers. There are two reports:
+  Standard   this season's games only
+  Look-back  only the extra signals that appear once last season's games are allowed too
 
-  Signal 3 (S3) — BTTS Form (first-class signal, per-league parameters)
-    Confidence = home_btts_pct (last N home games) x away_btts_pct (last N away games) x 100
-    Three gates: confidence >= conf_min  AND  home_odds >= home_odds_min
-                 AND  o25_odds >= o25_floor (aligned to S2 floor)
-    Fires standalone when S1/S2 do not trigger; also shown as a corroboration
-    tag (S1)(S3) or (S2)(S3) when S3 qualifies on the same fixture.
-
-Leagues:
-    E0  Premier League        E1  Championship
-    E2  League One            E3  League Two
-    D1  Bundesliga            D2  2. Bundesliga
-    F1  Ligue 1               F2  Ligue 2
-    N1  Eredivisie
-    SP1 La Liga
-    B1  Belgian Pro League
-    P1  Primeira Liga         I1  Serie A
-
-Data sources:
-  History:   football-data.co.uk/mmz4281/{season}/{code}.csv
-  Fixtures:  football-data.co.uk/fixtures.csv
-
-Scheduling:
-  Automated: 08:00 daily — covers next 24 hours
-  Manual:    /o25, /o25 tomorrow, /o25 YYYY-MM-DD, /o25 rescan
+Run from the command line:  python o25_analysis.py [today|tomorrow|friday|2027-01-02|scan] [lb]
 """
 
 import os
+import sys
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from html import escape
+from io import StringIO
+from zoneinfo import ZoneInfo
+
 import pandas as pd
 import requests
-from io import StringIO
-from datetime import date, datetime, timedelta
-import warnings
-warnings.filterwarnings("ignore")
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
+# ── Settings ─────────────────────────────────────────────────────────────────
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Season derivation
-# ─────────────────────────────────────────────────────────────────────────────
+LONDON = ZoneInfo("Europe/London")
+SCAN_DAYS_AHEAD = 4    # a scan covers today plus this many days
 
-def _derive_season() -> str:
-    """
-    Auto-derive season code from today's date.
-    UK seasons run Aug-May.  Aug 2025 -> '2526', Feb 2026 -> '2526'.
-    Override with BTTS_SEASON env var if needed.
-    """
-    override = os.environ.get("BTTS_SEASON")
-    if override:
-        return override
-    today = date.today()
-    start_year = today.year if today.month >= 8 else today.year - 1
-    return f"{start_year % 100:02d}{(start_year + 1) % 100:02d}"
-
-
-SEASON = _derive_season()
-
-
-def _season_span(n_seasons: int) -> list[str]:
-    """
-    Return the last n_seasons season codes, most recent first.
-    E.g. SEASON='2627', n_seasons=2 -> ['2627', '2526']
-    Used by o25_lb to pull history that spans multiple seasons.
-    """
-    start_year = int(SEASON[:2])
-    codes = []
-    for i in range(n_seasons):
-        y1 = start_year - i
-        y2 = y1 + 1
-        codes.append(f"{y1 % 100:02d}{y2 % 100:02d}")
-    return codes
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# League metadata
-# ─────────────────────────────────────────────────────────────────────────────
-
-LEAGUE_META = {
-    "E0":  {"name": "Premier League"},
-    "E1":  {"name": "Championship"},
-    "E2":  {"name": "League One"},
-    "E3":  {"name": "League Two"},
-    "D1":  {"name": "Bundesliga"},
-    "D2":  {"name": "2. Bundesliga"},
-    "F1":  {"name": "Ligue 1"},
-    "F2":  {"name": "Ligue 2"},
-    "N1":  {"name": "Eredivisie"},
-    "SP1": {"name": "La Liga"},
-    "B1":  {"name": "Belgian Pro League"},
-    "P1":  {"name": "Primeira Liga"},
-    "I1":  {"name": "Serie A"},
-}
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Per-league signal parameters
-# Transcribed directly from SIGNALS_PARAMETERS.csv
-#
-# s1 = Signal 1 (Leaky Home) params, or None if not in the CSV for that league
-# s2 = Signal 2 (Strong Away) params, or None if not in the CSV for that league
-#
-# Fields:
-#   tier          - "Selective", "Balanced", or "Volume" (from CSV)
-#   lookback      - number of recent venue games to use
-#   home_concedes - home avg goals conceded per home game (gate for S1, threshold for S2)
-#   home_overs    - home overs rate threshold (S1 flag), decimal
-#   away_overs    - away overs rate threshold, decimal
-#   home_total    - home avg total goals per home game (S1 flag)
-#   home_leaky    - home leaky-dominant rate (S1 flag), decimal
-#   away_scored   - away avg goals scored per away game
-#   odds_floor    - minimum O2.5 market odds; None = no floor
-# ─────────────────────────────────────────────────────────────────────────────
-
-SIGNAL_PARAMS = {
-
-    # ── E0 — Premier League ──────────────────────────────────────────────────
-    "E0": {
-        "s1": {
-            "tier": "Selective", "lookback": 8,
-            "home_concedes": 1.25, "home_overs": 0.625, "away_overs": 0.625,
-            "home_total": 3, "home_leaky": 0.35, "away_scored": 1.2,
-            "odds_floor": 1.85, "min_flags": 4,
-        },
-        "s2": {
-            "tier": "Selective", "lookback": 6,
-            "away_scored": 1.5, "away_overs": 0.625, "home_concedes": 1.25,
-            "odds_floor": 1.75,
-        },
-    },
-
-    # ── E1 — Championship ────────────────────────────────────────────────────
-    "E1": {
-        "s1": None,
-        "s2": {
-            "tier": "Selective", "lookback": 6,
-            "away_scored": 1.5, "away_overs": 0.75, "home_concedes": 1.5,
-            "odds_floor": 1.75,
-        },
-    },
-
-    # ── E2 — League One ──────────────────────────────────────────────────────
-    "E2": {
-        "s1": None,
-        "s2": {
-            "tier": "Balanced", "lookback": 6,
-            "away_scored": 1.25, "away_overs": 0.75, "home_concedes": 1.25,
-            "odds_floor": 1.85,
-        },
-    },
-
-    # ── E3 — League Two ──────────────────────────────────────────────────────
-    "E3": {
-        "s1": None,
-        "s2": {
-            "tier": "Selective", "lookback": 6,
-            "away_scored": 1.5, "away_overs": 0.75, "home_concedes": 1.25,
-            "odds_floor": 1.85,
-        },
-    },
-
-    # ── D1 — Bundesliga ──────────────────────────────────────────────────────
-    "D1": {
-        "s1": None,
-        "s2": {
-            "tier": "Selective", "lookback": 7,
-            "away_scored": 1.5, "away_overs": 0.625, "home_concedes": 1.5,
-            "odds_floor": 1.65,
-        },
-    },
-
-    # ── D2 — 2. Bundesliga ───────────────────────────────────────────────────
-    "D2": {
-        "s1": None,
-        "s2": {
-            "tier": "Selective", "lookback": 8,
-            "away_scored": 1.25, "away_overs": 0.50, "home_concedes": 1.25,
-            "odds_floor": 1.75,
-        },
-    },
-
-    # ── F1 — Ligue 1 ─────────────────────────────────────────────────────────
-    "F1": {
-        "s1": None,
-        "s2": {
-            "tier": "Selective", "lookback": 8,
-            "away_scored": 1.5, "away_overs": 0.625, "home_concedes": 1.25,
-            "odds_floor": 1.85,
-        },
-    },
-
-    # ── F2 — Ligue 2 ─────────────────────────────────────────────────────────
-    "F2": {
-        "s1": None,
-        "s2": None,
-    },
-
-    # ── N1 — Eredivisie ──────────────────────────────────────────────────────
-    "N1": {
-        "s1": {
-            "tier": "Selective", "lookback": 7,
-            "home_concedes": 0.75, "home_overs": 0.625, "away_overs": 0.625,
-            "home_total": 2.5, "home_leaky": 0.35, "away_scored": 1.2,
-            "odds_floor": 1.85, "min_flags": 4,
-        },
-        "s2": {
-            "tier": "Selective", "lookback": 7,
-            "away_scored": 1.25, "away_overs": 0.625, "home_concedes": 1.0,
-            "odds_floor": 1.85,
-        },
-    },
-
-    # ── SP1 — La Liga ────────────────────────────────────────────────────────
-    "SP1": {
-        "s1": {
-            "tier": "Balanced", "lookback": 6,
-            "home_concedes": 1.5, "home_overs": 0.625, "away_overs": 0.625,
-            "home_total": 3.0, "home_leaky": 0.45, "away_scored": 1.4,
-            "odds_floor": 1.80, "min_flags": 3,
-        },
-        "s2": None,
-    },
-
-    # ── B1 — Belgian Pro League ──────────────────────────────────────────────
-    "B1": {
-        "s1": None,
-        "s2": {
-            "tier": "Balanced", "lookback": 8,
-            "away_scored": 1.5, "away_overs": 0.75, "home_concedes": 1.25,
-            "odds_floor": 1.75,
-        },
-    },
-
-    # ── P1 — Primeira Liga ───────────────────────────────────────────────────
-    "P1": {
-        "s1": {"tier": "Balanced", "lookback": 6,
-            "home_concedes": 1.0, "home_overs": 0.50, "away_overs": 0.625,
-            "home_total": 2.5, "home_leaky": 0.45, "away_scored": 1.4,
-            "odds_floor": 2.05, "min_flags": 3},
-        "s2": None,                      # inverted curve, 1.7 bets/season, -7.8%
-    },
-
-    # ── I1 — Serie A ─────────────────────────────────────────────────────────
-    "I1": {
-        "s1": {"tier": "Selective", "lookback": 7,
-            "home_concedes": 1.0, "home_overs": 0.625, "away_overs": 0.625,
-            "home_total": 2.5, "home_leaky": 0.35, "away_scored": 1.2,
-            "odds_floor": 2.05, "min_flags": 3},
-        "s2": None,
-    },
-}
-
-# Default minimum flags required for Signal 1.
-# Individual leagues may override this via the "min_flags" key in their s1 params.
-S1_MIN_FLAGS = 3
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Signal 3 (S3) — BTTS form parameters
-#
-# S3 qualifies on three gates:
-#   1. confidence = home_btts_pct (last N home games) x away_btts_pct (last N away games) x 100
-#      must reach conf_min
-#   2. home_odds >= home_odds_min  (filters out heavy favourites)
-#   3. o25_odds >= o25_floor       (aligned to S2 odds floor for the same league)
-#
-# Fields:
-#   lookback      - venue-specific games lookback (full window required)
-#   conf_min      - minimum confidence % to qualify
-#   home_odds_min - minimum home match result odds; None = no filter
-#   o25_floor     - minimum O2.5 odds; None = no floor
-#
-# Leagues not in this dict have no S3 parameters and are skipped.
-# ─────────────────────────────────────────────────────────────────────────────
-
-S3_PARAMS = {
-    "E0":  {"lookback": 6,  "conf_min": 50, "home_odds_min": 2.3,  "o25_floor": 1.80},
-    "E1":  {"lookback": 8,  "conf_min": 50, "home_odds_min": 2.3,  "o25_floor": 1.85},
-    "E2":  {"lookback": 6,  "conf_min": 50, "home_odds_min": 2.1,  "o25_floor": 1.85},
-    "E3":  {"lookback": 8,  "conf_min": 50, "home_odds_min": 2.3,  "o25_floor": 1.80},
-    "D1":  {"lookback": 6,  "conf_min": 50, "home_odds_min": 2.0,  "o25_floor": 1.65},
-    "D2":  {"lookback": 8,  "conf_min": 50, "home_odds_min": 2.3,  "o25_floor": 1.85},
-    "F2":  {"lookback": 6,  "conf_min": 45, "home_odds_min": 2.3,  "o25_floor": 1.85},
-    "N1":  {"lookback": 6,  "conf_min": 50, "home_odds_min": 2.0,  "o25_floor": 1.80},
-    "I1":  {"lookback": 7,  "conf_min": 45, "home_odds_min": 2.3,  "o25_floor": 1.90},
-    "SP1": {"lookback": 7,  "conf_min": 50, "home_odds_min": 2.3,  "o25_floor": 1.85},
-    "B1":  {"lookback": 8,  "conf_min": 50, "home_odds_min": 2.3,  "o25_floor": 1.85},
-}
-
-# ─────────────────────────────────────────────────────────────────────────────
-# URL helpers
-# ─────────────────────────────────────────────────────────────────────────────
-
-FIXTURES_URL = "https://www.football-data.co.uk/fixtures.csv"
-
-
-def _history_url(code: str, season: str = None) -> str:
-    return f"https://www.football-data.co.uk/mmz4281/{season or SEASON}/{code}.csv"
-
-
-# Home result odds — MaxH is best available across all tracked bookies
+BASE_URL = "https://www.football-data.co.uk"
+O25_ODDS_COLS = ["Max>2.5", "Avg>2.5", "B365>2.5", "P>2.5", "BW>2.5", ">2.5"]
 HOME_ODDS_COLS = ["MaxH", "AvgH", "B365H", "PSH", "BWH", "IWH"]
-# O2.5 odds column priority — Max>2.5 gives the best available price across
-# all bookmakers tracked by football-data.co.uk. Avg>2.5 is the market average.
-# Individual bookies (B365, Pinnacle) used as fallback when Max/Avg not present.
-O25_ODDS_COLS  = ["Max>2.5", "Avg>2.5", "B365>2.5", "P>2.5", "BW>2.5", ">2.5"]
 
-TELEGRAM_MAX_LENGTH = 4096
-
-DAY_NAMES = {
-    0: "Monday", 1: "Tuesday", 2: "Wednesday",
-    3: "Thursday", 4: "Friday", 5: "Saturday", 6: "Sunday",
+LEAGUES = {
+    "E0": "Premier League", "E1": "Championship", "E2": "League One", "E3": "League Two",
+    "D1": "Bundesliga", "D2": "2. Bundesliga", "F1": "Ligue 1", "F2": "Ligue 2",
+    "N1": "Eredivisie", "SP1": "La Liga", "B1": "Belgian Pro League",
+    "P1": "Primeira Liga", "I1": "Serie A",
 }
 
+# ── Signal parameters (from the backtest) ────────────────────────────────────
+# A league that is not listed does not use that signal, because it did not work there.
+# Odds floors are set separately for each signal, so they differ within a league on purpose.
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Data fetching
-# ─────────────────────────────────────────────────────────────────────────────
+S1_COLS = ("tier", "lookback", "home_concedes", "home_overs", "away_overs",
+           "home_total", "home_leaky", "away_scored", "min_flags", "floor")
+S1 = {code: dict(zip(S1_COLS, row)) for code, row in {
+    "E0":  ("Selective", 8, 1.25, 0.625, 0.625, 3.0, 0.35, 1.2, 4, 1.85),
+    "N1":  ("Selective", 7, 0.75, 0.625, 0.625, 2.5, 0.35, 1.2, 4, 1.85),
+    "SP1": ("Balanced",  6, 1.50, 0.625, 0.625, 3.0, 0.45, 1.4, 3, 1.80),
+    "P1":  ("Balanced",  6, 1.00, 0.500, 0.625, 2.5, 0.45, 1.4, 3, 2.05),
+    "I1":  ("Selective", 7, 1.00, 0.625, 0.625, 2.5, 0.35, 1.2, 3, 2.05),
+}.items()}
 
-def _fetch_csv(url: str) -> pd.DataFrame:
-    """Fetch a CSV from a URL and return a cleaned DataFrame."""
-    resp = requests.get(url, timeout=15)
-    resp.raise_for_status()
-    df = pd.read_csv(StringIO(resp.content.decode("utf-8-sig")))
-    df.columns = df.columns.str.strip()
-    return df
+S2_COLS = ("tier", "lookback", "away_scored", "away_overs", "home_concedes", "floor")
+S2 = {code: dict(zip(S2_COLS, row)) for code, row in {
+    "E0": ("Selective", 6, 1.50, 0.625, 1.25, 1.75),
+    "E1": ("Selective", 6, 1.50, 0.750, 1.50, 1.75),
+    "E2": ("Balanced",  6, 1.25, 0.750, 1.25, 1.85),
+    "E3": ("Selective", 6, 1.50, 0.750, 1.25, 1.85),
+    "D1": ("Selective", 7, 1.50, 0.625, 1.50, 1.65),
+    "D2": ("Selective", 8, 1.25, 0.500, 1.25, 1.75),
+    "F1": ("Selective", 8, 1.50, 0.625, 1.25, 1.85),
+    "N1": ("Selective", 7, 1.25, 0.625, 1.00, 1.85),
+    "B1": ("Balanced",  8, 1.50, 0.750, 1.25, 1.75),
+}.items()}
 
-
-def download_fixtures() -> pd.DataFrame:
-    """
-    Download upcoming fixtures.
-    Source: football-data.co.uk/fixtures.csv
-    """
-    df = _fetch_csv(FIXTURES_URL)
-    df = df.dropna(subset=["HomeTeam", "AwayTeam", "Div"])
-    df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, errors="coerce")
-    df = df.dropna(subset=["Date"])
-    if "Time" not in df.columns:
-        df["Time"] = "TBC"
-    else:
-        df["Time"] = df["Time"].fillna("TBC").astype(str).str.strip()
-        df.loc[df["Time"] == "", "Time"] = "TBC"
-    return df
-
-
-def download_history(code: str) -> pd.DataFrame:
-    """Download completed results for a league."""
-    url = _history_url(code)
-    resp = requests.get(url, timeout=15)
-    resp.raise_for_status()
-    df = pd.read_csv(StringIO(resp.content.decode("utf-8-sig")))
-    df.columns = df.columns.str.strip()
-    df = df.dropna(subset=["HomeTeam", "AwayTeam", "FTHG", "FTAG"])
-    df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, errors="coerce")
-    df = df.dropna(subset=["Date"])
-    df["FTHG"] = pd.to_numeric(df["FTHG"], errors="coerce").fillna(0).astype(int)
-    df["FTAG"] = pd.to_numeric(df["FTAG"], errors="coerce").fillna(0).astype(int)
-    return df
+S3_COLS = ("lookback", "min_confidence", "min_home_odds", "floor")
+S3 = {code: dict(zip(S3_COLS, row)) for code, row in {
+    "E0":  (6, 50, 2.3, 1.80),
+    "E1":  (8, 50, 2.3, 1.85),
+    "E2":  (6, 50, 2.1, 1.85),
+    "E3":  (8, 50, 2.3, 1.80),
+    "D1":  (6, 50, 2.0, 1.65),
+    "D2":  (8, 50, 2.3, 1.85),
+    "F2":  (6, 45, 2.3, 1.85),
+    "N1":  (6, 50, 2.0, 1.80),
+    "I1":  (7, 45, 2.3, 1.90),
+    "SP1": (7, 50, 2.3, 1.85),
+    "B1":  (8, 50, 2.3, 1.85),
+}.items()}
 
 
-def download_history_span(code: str, n_seasons: int = 2) -> pd.DataFrame:
-    """
-    Download and concatenate completed results for a league across the last
-    n_seasons seasons (most recent first), for cross-season lookback (o25_lb).
+@dataclass
+class Scan:
+    """Result of a scan. `warnings` lists anything that could make it incomplete."""
+    picks: list = field(default_factory=list)
+    fixtures: int = 0
+    warnings: list = field(default_factory=list)
 
-    Each season's file only contains games that division actually played that
-    season, so a team that was promoted or relegated simply won't appear in
-    the season(s) it wasn't in this division — no extra filtering needed.
-    """
-    frames = []
-    for season in _season_span(n_seasons):
-        url = _history_url(code, season)
+
+# ── Dates ────────────────────────────────────────────────────────────────────
+
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+def today() -> date:
+    return datetime.now(LONDON).date()
+
+
+def scan_window() -> tuple[date, date]:
+    """The dates a scan covers: today and the next SCAN_DAYS_AHEAD days, inclusive."""
+    return today(), today() + timedelta(days=SCAN_DAYS_AHEAD)
+
+
+def parse_day(text: str = "") -> date:
+    """'', today, tomorrow, sat/saturday, 2027-01-02 or 02-01-2027. Otherwise ValueError."""
+    text = text.strip().lower()
+    if text in ("", "today"):
+        return today()
+    if text == "tomorrow":
+        return today() + timedelta(days=1)
+    if len(text) >= 3:
+        for number, name in enumerate(WEEKDAYS):
+            if name.startswith(text):
+                return today() + timedelta(days=(number - today().weekday()) % 7)
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"):
         try:
-            resp = requests.get(url, timeout=15)
-            resp.raise_for_status()
-            df = pd.read_csv(StringIO(resp.content.decode("utf-8-sig")))
-            df.columns = df.columns.str.strip()
-            frames.append(df)
-        except Exception as e:
-            print(f"  -> WARNING: {code} {season} history fetch failed ({e})")
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            pass
+    raise ValueError(f"'{text}' is not a day I recognise")
 
-    if not frames:
-        raise RuntimeError(f"No history available for {code} across {n_seasons} seasons")
 
-    df = pd.concat(frames, ignore_index=True)
-    df = df.dropna(subset=["HomeTeam", "AwayTeam", "FTHG", "FTAG"])
+# ── Data ─────────────────────────────────────────────────────────────────────
+
+_http = requests.Session()
+_http.mount("https://", HTTPAdapter(max_retries=Retry(
+    total=3, backoff_factor=1, status_forcelist=[429, 500, 502, 503, 504])))
+
+
+def season_codes(count: int) -> list[str]:
+    """Season codes, current first, e.g. ['2627', '2526']. BTTS_SEASON overrides the current."""
+    override = os.environ.get("BTTS_SEASON")
+    now = today()
+    start = int(override[:2]) if override else (now.year - (now.month < 8)) % 100
+    return [f"{start - i:02d}{start - i + 1:02d}" for i in range(count)]
+
+
+def _read_csv(url: str) -> pd.DataFrame:
+    response = _http.get(url, timeout=15)
+    response.raise_for_status()
+    df = pd.read_csv(StringIO(response.content.decode("utf-8-sig")))
+    df.columns = df.columns.str.strip()
     df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, errors="coerce")
-    df = df.dropna(subset=["Date"])
-    df["FTHG"] = pd.to_numeric(df["FTHG"], errors="coerce").fillna(0).astype(int)
-    df["FTAG"] = pd.to_numeric(df["FTAG"], errors="coerce").fillna(0).astype(int)
-    return df.sort_values("Date").reset_index(drop=True)
+    return df.dropna(subset=["Date", "HomeTeam", "AwayTeam"])
 
 
-def _extract_odds(row: pd.Series, cols: list) -> float | None:
-    """Return first valid numeric odds value from a priority list of columns."""
-    for col in cols:
-        if col in row.index:
-            val = pd.to_numeric(row.get(col), errors="coerce")
-            if pd.notna(val) and val > 1.0:
-                return round(float(val), 2)
+def load_fixtures(start: date, end: date, leagues) -> pd.DataFrame:
+    """Every fixture dated start to end inclusive. Whole days, whatever the time is now."""
+    df = _read_csv(f"{BASE_URL}/fixtures.csv")
+    df = df[df["Div"].isin(list(leagues)) & df["Date"].dt.date.between(start, end)].copy()
+    times = df["Time"] if "Time" in df.columns else pd.Series(index=df.index, dtype=object)
+    df["Time"] = times.fillna("").astype(str).str.strip().replace("", "TBC")
+    return df
+
+
+def load_results(code: str, seasons: int = 1) -> tuple[pd.DataFrame, list[str]]:
+    """Completed games, newest season first, plus warnings for any season that failed."""
+    frames, warnings = [], []
+    for i, season in enumerate(season_codes(seasons)):
+        try:
+            df = _read_csv(f"{BASE_URL}/mmz4281/{season}/{code}.csv")
+            frames.append(df.assign(ThisSeason=(i == 0)))
+        except Exception as error:
+            # In August the new season's file may not exist yet. After that, carrying on
+            # without it would quietly score teams on last season's form.
+            if i == 0 and (seasons == 1 or today().month != 8):
+                raise
+            print(f"{code} {season}: {error}", file=sys.stderr)
+            warnings.append(f"{LEAGUES[code]}: {season} results unavailable")
+    if not frames:
+        raise RuntimeError("no results available")
+    df = pd.concat(frames, ignore_index=True)
+    for col in ("FTHG", "FTAG"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df.dropna(subset=["FTHG", "FTAG"]), warnings
+
+
+def get_odds(row, columns: list[str]) -> float | None:
+    """First usable price from a priority list of columns."""
+    for col in columns:
+        price = pd.to_numeric(row.get(col), errors="coerce")
+        if pd.notna(price) and price > 1:
+            return round(float(price), 2)
     return None
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Date helpers
-# ─────────────────────────────────────────────────────────────────────────────
-
-def parse_target_date(text: str | None) -> date:
-    """
-    Parse a user-supplied date argument for a specific-date override.
-    O2.5 normally runs on a 24-hour rolling window — this is only used
-    when the user explicitly passes a YYYY-MM-DD date via /o25 YYYY-MM-DD.
-    Supports: today / tomorrow / YYYY-MM-DD
-    Returns today if input is empty or unrecognised.
-    """
-    if not text or not text.strip():
-        return date.today()
-    text = text.strip().lower()
-    if text == "today":
-        return date.today()
-    if text == "tomorrow":
-        return date.today() + timedelta(days=1)
-    try:
-        return date.fromisoformat(text)
-    except ValueError:
-        pass
-    return date.today()
+def last_games(results, team: str, venue: str, before: date, n: int) -> pd.DataFrame | None:
+    """A team's last n games at a venue ('Home'/'Away') before a date, or None if too few."""
+    games = results[(results[f"{venue}Team"] == team) & (results["Date"].dt.date < before)]
+    games = games.sort_values("Date", ascending=False).head(n)
+    return games if len(games) == n else None
 
 
-def get_fixtures_in_window(fixtures_df: pd.DataFrame,
-                            start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
-    """Return fixtures with kick-off between start_dt and end_dt."""
-    mask = (
-        (fixtures_df["Date"] >= pd.Timestamp(start_dt))
-        & (fixtures_df["Date"] < pd.Timestamp(end_dt))
-        & (fixtures_df["Div"].isin(LEAGUE_META.keys()))
-    )
-    return fixtures_df[mask].copy()
+def overs_rate(games) -> float:
+    return ((games["FTHG"] + games["FTAG"]) >= 3).mean()
 
 
-def get_fixtures_for_date(fixtures_df: pd.DataFrame, target: date) -> pd.DataFrame:
-    """Return fixtures on a specific calendar date."""
-    mask = (
-        (fixtures_df["Date"].dt.date == target)
-        & (fixtures_df["Div"].isin(LEAGUE_META.keys()))
-    )
-    return fixtures_df[mask].copy()
+def btts_rate(games) -> float:
+    return ((games["FTHG"] > 0) & (games["FTAG"] > 0)).mean()
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Statistical metric helpers
-# ─────────────────────────────────────────────────────────────────────────────
+# ── Signals: each takes the two teams' recent venue games and returns a summary or None ──
 
-def _last_n_home(df: pd.DataFrame, team: str, before: date, n: int) -> pd.DataFrame:
-    """Last N completed home games, strictly before fixture date."""
-    mask = (df["HomeTeam"] == team) & (df["Date"].dt.date < before)
-    return df[mask].sort_values("Date", ascending=False).head(n)
-
-
-def _last_n_away(df: pd.DataFrame, team: str, before: date, n: int) -> pd.DataFrame:
-    """Last N completed away games, strictly before fixture date."""
-    mask = (df["AwayTeam"] == team) & (df["Date"].dt.date < before)
-    return df[mask].sort_values("Date", ascending=False).head(n)
-
-
-def _min_req(n: int) -> int:
-    """
-    Minimum games required before computing a metric.
-    Full lookback is required — if a team hasn't played enough venue games
-    this season the signal is not triggered. No partial history fallback.
-    """
-    return n
-
-
-def _avg_home_conceded(df, team, before, n):
-    games = _last_n_home(df, team, before, n)
-    if len(games) < _min_req(n):
+def check_s1(p, home, away) -> str | None:
+    if home is None or home["FTAG"].mean() < p["home_concedes"]:
         return None
-    return games["FTAG"].mean()
-
-
-def _avg_away_scored(df, team, before, n):
-    games = _last_n_away(df, team, before, n)
-    if len(games) < _min_req(n):
-        return None
-    return games["FTAG"].mean()
-
-
-def _home_overs_rate(df, team, before, n):
-    games = _last_n_home(df, team, before, n)
-    if len(games) < _min_req(n):
-        return None
-    return ((games["FTHG"] + games["FTAG"]) > 2.5).mean()
-
-
-def _away_overs_rate(df, team, before, n):
-    games = _last_n_away(df, team, before, n)
-    if len(games) < _min_req(n):
-        return None
-    return ((games["FTHG"] + games["FTAG"]) > 2.5).mean()
-
-
-def _home_avg_total(df, team, before, n):
-    games = _last_n_home(df, team, before, n)
-    if len(games) < _min_req(n):
-        return None
-    return (games["FTHG"] + games["FTAG"]).mean()
-
-
-def _home_leaky_rate(df, team, before, n):
-    """
-    Fraction of home games: team won/drew but conceded in a 3+ goal game.
-    E.g. 2-1, 3-1, 4-2 — home team dominant but leaky.
-    """
-    games = _last_n_home(df, team, before, n)
-    if len(games) < _min_req(n):
-        return None
-    leaky = games[
-        (games["FTHG"] >= games["FTAG"])           # won or drew
-        & (games["FTAG"] > 0)                      # conceded
-        & ((games["FTHG"] + games["FTAG"]) >= 3)   # 3+ total goals
+    total = home["FTHG"] + home["FTAG"]
+    leaky = (home["FTHG"] >= home["FTAG"]) & (home["FTAG"] > 0) & (total >= 3)
+    flags = [
+        overs_rate(home) >= p["home_overs"],
+        total.mean() >= p["home_total"],
+        leaky.mean() >= p["home_leaky"],
+        away is not None and overs_rate(away) >= p["away_overs"],
+        away is not None and away["FTAG"].mean() >= p["away_scored"],
     ]
-    return len(leaky) / len(games)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Signal 1 — Leaky Home
-# ─────────────────────────────────────────────────────────────────────────────
-
-def check_signal1(df: pd.DataFrame, home: str, away: str,
-                  fixture_date: date, code: str) -> dict | None:
-    """
-    Evaluate Signal 1 (Leaky Home).
-
-    1. Gate: home avg goals conceded per home game >= p["home_concedes"]
-    2. Flags: count satisfied conditions out of 5 possible flags
-    3. Must meet the required flag count — defaults to S1_MIN_FLAGS (3) but
-       individual leagues can override via "min_flags" in their s1 params.
-    4. Odds check is handled in the caller (needs the fixture row)
-
-    Returns a result dict or None.
-    """
-    p = SIGNAL_PARAMS.get(code, {}).get("s1")
-    if p is None:
+    if sum(flags) < p["min_flags"]:
         return None
+    return (f"home concedes {home['FTAG'].mean():.2f}/g, "
+            f"{sum(flags)} of 5 flags (needs {p['min_flags']})")
 
-    lb = p["lookback"]
-    # Per-league override; fall back to global default
-    min_flags = p.get("min_flags", S1_MIN_FLAGS)
 
-    # Gate
-    h_conc = _avg_home_conceded(df, home, fixture_date, lb)
-    if h_conc is None or h_conc < p["home_concedes"]:
+def check_s2(p, home, away) -> str | None:
+    if home is None or away is None:
         return None
-
-    # Flags
-    flags = 0
-
-    h_ov = _home_overs_rate(df, home, fixture_date, lb)
-    if h_ov is not None and h_ov >= p["home_overs"]:
-        flags += 1
-
-    a_ov = _away_overs_rate(df, away, fixture_date, lb)
-    if a_ov is not None and a_ov >= p["away_overs"]:
-        flags += 1
-
-    h_tot = _home_avg_total(df, home, fixture_date, lb)
-    if h_tot is not None and h_tot >= p["home_total"]:
-        flags += 1
-
-    h_lk = _home_leaky_rate(df, home, fixture_date, lb)
-    if h_lk is not None and h_lk >= p["home_leaky"]:
-        flags += 1
-
-    a_sc = _avg_away_scored(df, away, fixture_date, lb)
-    if a_sc is not None and a_sc >= p["away_scored"]:
-        flags += 1
-
-    if flags < min_flags:
+    if (away["FTAG"].mean() < p["away_scored"] or overs_rate(away) < p["away_overs"]
+            or home["FTAG"].mean() < p["home_concedes"]):
         return None
-
-    return {
-        "signal":     "S1",
-        "tier":       p["tier"],
-        "home_conc":  round(h_conc, 2),
-        "flags":      flags,
-        "min_flags":  min_flags,
-        "odds_floor": p.get("odds_floor"),
-    }
+    return (f"away scores {away['FTAG'].mean():.2f}/g, away overs {overs_rate(away):.0%}, "
+            f"home concedes {home['FTAG'].mean():.2f}/g")
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Signal 2 — Strong Away
-# ─────────────────────────────────────────────────────────────────────────────
-
-def check_signal2(df: pd.DataFrame, home: str, away: str,
-                  fixture_date: date, code: str) -> dict | None:
-    """
-    Evaluate Signal 2 (Strong Away).
-    All three hard thresholds must be met simultaneously.
-    Returns a result dict or None.
-    """
-    p = SIGNAL_PARAMS.get(code, {}).get("s2")
-    if p is None:
+def check_s3(p, home, away, home_odds) -> str | None:
+    if home is None or away is None:
         return None
-
-    lb = p["lookback"]
-
-    a_sc = _avg_away_scored(df, away, fixture_date, lb)
-    if a_sc is None or a_sc < p["away_scored"]:
+    confidence = btts_rate(home) * btts_rate(away) * 100
+    if confidence < p["min_confidence"]:
         return None
-
-    a_ov = _away_overs_rate(df, away, fixture_date, lb)
-    if a_ov is None or a_ov < p["away_overs"]:
+    if home_odds is None or home_odds < p["min_home_odds"]:
         return None
-
-    h_conc = _avg_home_conceded(df, home, fixture_date, lb)
-    if h_conc is None or h_conc < p["home_concedes"]:
-        return None
-
-    return {
-        "signal":      "S2",
-        "tier":        p["tier"],
-        "away_scored": round(a_sc, 2),
-        "away_overs":  round(a_ov * 100, 1),
-        "home_conc":   round(h_conc, 2),
-        "odds_floor":  p.get("odds_floor"),
-    }
+    return (f"BTTS home {btts_rate(home):.0%}, away {btts_rate(away):.0%}, "
+            f"confidence {confidence:.0f}%")
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Odds floor check
-# ─────────────────────────────────────────────────────────────────────────────
-
-def passes_odds_floor(o25_odds: float | None, sig: dict) -> tuple[bool, str]:
-    """
-    Returns (passes: bool, display_note: str).
-    Fails if O2.5 odds are below the league's floor (pick excluded).
-    If no floor is defined, or odds aren't present in the data, the pick
-    passes through with a note.
-    """
-    odds_floor = sig.get("odds_floor")
-
-    if odds_floor is None:
-        # No floor defined for this signal — always pass
-        note = f"O2.5 {o25_odds:.2f}" if o25_odds else "O2.5 — (no floor)"
-        return True, note
-
-    if o25_odds is None:
-        # Odds not available in fixture row — show pick with note
-        return True, f"O2.5 not in data (floor: {odds_floor:.2f})"
-
-    if o25_odds >= odds_floor:
-        return True, f"O2.5 {o25_odds:.2f} (floor: {odds_floor:.2f})"
-    else:
-        return False, f"O2.5 {o25_odds:.2f} below floor {odds_floor:.2f}"
+SIGNALS = {"S1": ("Leaky Home", S1), "S2": ("Strong Away", S2), "S3": ("BTTS Form", S3)}
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Main analysis runner
-#
-# run_analysis() and o25_lb() share the same fixture-selection and signal
-# logic below — the only thing that differs between them is how league
-# history is loaded (single season vs. multi-season). That shared logic
-# lives in _select_day_fixtures(), _leagues_needed(), _load_history(), and
-# _analyze_fixtures().
-# ─────────────────────────────────────────────────────────────────────────────
+def find_signals(row, results) -> list[dict]:
+    """Every signal one fixture triggers, using whichever results it is given."""
+    code, day = row["Div"], row["Date"].date()
+    o25_odds, home_odds = get_odds(row, O25_ODDS_COLS), get_odds(row, HOME_ODDS_COLS)
+    signals = []
 
-def _select_day_fixtures(fixtures_df: pd.DataFrame,
-                         target_date: date = None,
-                         use_24h_window: bool = False) -> tuple[pd.DataFrame, str]:
-    """Pick the fixture window (24h rolling or a specific date) and label it."""
-    if use_24h_window:
-        now = datetime.now()
-        end = now + timedelta(hours=24)
-        day_fixtures = get_fixtures_in_window(fixtures_df, now, end)
-        window_label = f"next 24h (until {end.strftime('%d %b %H:%M')})"
-    else:
-        if target_date is None:
-            target_date = date.today()
-        day_fixtures = get_fixtures_for_date(fixtures_df, target_date)
-        window_label = f"{DAY_NAMES[target_date.weekday()]} {target_date.strftime('%d %b %Y')}"
-    return day_fixtures, window_label
-
-
-def _leagues_needed(day_fixtures: pd.DataFrame) -> list[str]:
-    """
-    Leagues with S1, S2, or S3 configured that appear in this fixture window.
-    S3-only leagues (e.g. F2) are included so standalone S3 picks can be
-    evaluated even when S1/S2 are not active for that league.
-    """
-    return [
-        c for c in day_fixtures["Div"].unique()
-        if c in LEAGUE_META
-        and (SIGNAL_PARAMS.get(c, {}).get("s1") is not None
-             or SIGNAL_PARAMS.get(c, {}).get("s2") is not None
-             or c in S3_PARAMS)
-    ]
-
-
-def _load_history(leagues_needed: list[str], history_fn) -> dict:
-    """Load history for each needed league using the given loader function."""
-    history = {}
-    for code in leagues_needed:
-        name = LEAGUE_META[code]["name"]
-        print(f"  -> Loading {name}...", end=" ", flush=True)
-        try:
-            history[code] = history_fn(code)
-            print(f"{len(history[code])} results")
-        except Exception as e:
-            print(f"FAILED ({e})")
-    return history
-
-
-def _analyze_fixtures(day_fixtures: pd.DataFrame, history: dict) -> list[dict]:
-    """
-    Run S1/S2/S3 checks over every fixture in day_fixtures, using the given
-    per-league history dict. Returns a sorted list of qualifying picks.
-    """
-    results = []
-    skipped_odds = 0
-
-    for _, row in day_fixtures.iterrows():
-        code = row["Div"]
-        if code not in history:
+    for key, (name, params) in SIGNALS.items():
+        p = params.get(code)
+        # A missing O2.5 price does not block a pick; it is flagged in the message instead.
+        if p is None or (o25_odds is not None and o25_odds < p["floor"]):
             continue
-
-        df      = history[code]
-        home    = row["HomeTeam"]
-        away    = row["AwayTeam"]
-        fdate   = row["Date"].date()
-        kickoff = str(row.get("Time", "TBC")).strip() or "TBC"
-        league  = LEAGUE_META[code]["name"]
-
-        o25_odds  = _extract_odds(row, O25_ODDS_COLS)
-        home_odds = _extract_odds(row, HOME_ODDS_COLS)
-
-        # ── S1 / S2 ──────────────────────────────────────────────────────────
-        # Track which fixtures already have an S1/S2 result so S3 can mark
-        # itself as corroborating rather than standalone on the same fixture.
-        s12_fixture_keys = set()
-
-        for check_fn in (check_signal1, check_signal2):
-            sig = check_fn(df, home, away, fdate, code)
-            if sig is None:
-                continue
-
-            passes, odds_note = passes_odds_floor(o25_odds, sig)
-            if not passes:
-                skipped_odds += 1
-                continue
-
-            # S3 evaluated alongside S1/S2 to determine corroboration flag.
-            s3_result = check_signal3(df, home, away, fdate, code, home_odds, o25_odds)
-            s12_fixture_keys.add((home, away, fdate))
-
-            results.append({
-                "code":        code,
-                "league":      league,
-                "date":        fdate.strftime("%d %b %Y"),
-                "day_name":    DAY_NAMES[fdate.weekday()],
-                "kickoff":     kickoff,
-                "home":        home,
-                "away":        away,
-                "home_odds":   home_odds,
-                "o25_odds":    o25_odds,
-                "odds_note":   odds_note,
-                "s3":          s3_result is not None,   # corroboration flag
-                **sig,
-            })
-
-        # ── S3 standalone ────────────────────────────────────────────────────
-        # Only add a standalone S3 pick if this fixture was NOT already
-        # captured by S1 or S2 above. S3-only leagues (e.g. F2) have no
-        # S1/S2 config so they will always reach this branch.
-        fixture_key = (home, away, fdate)
-        if fixture_key not in s12_fixture_keys:
-            s3_result = check_signal3(df, home, away, fdate, code, home_odds, o25_odds)
-            if s3_result is not None:
-                floor = s3_result.get("o25_floor")
-                if o25_odds is not None:
-                    odds_note = f"O2.5 {o25_odds:.2f}" + (f" (floor: {floor:.2f})" if floor else "")
-                else:
-                    odds_note = f"O2.5 not in data" + (f" (floor: {floor:.2f})" if floor else "")
-
-                results.append({
-                    "code":        code,
-                    "league":      league,
-                    "date":        fdate.strftime("%d %b %Y"),
-                    "day_name":    DAY_NAMES[fdate.weekday()],
-                    "kickoff":     kickoff,
-                    "home":        home,
-                    "away":        away,
-                    "home_odds":   home_odds,
-                    "o25_odds":    o25_odds,
-                    "odds_note":   odds_note,
-                    "s3":          False,   # this IS the S3 pick — no separate corroboration flag
-                    **s3_result,
-                })
-
-    if skipped_odds:
-        print(f"  -> {skipped_odds} picks excluded (odds below floor)")
-    print(f"  -> Complete. {len(results)} qualifying picks.")
-
-    # Sort: S1 before S2 before S3, Selective before Balanced/Volume, then kickoff
-    tier_order = {"Selective": 0, "Balanced": 1, "Volume": 2}
-    sig_order  = {"S1": 0, "S2": 1, "S3": 2}
-    results.sort(key=lambda x: (
-        sig_order.get(x["signal"], 9),
-        tier_order.get(x["tier"], 9),
-        x["kickoff"],
-    ))
-    return results
-
-
-def run_analysis(target_date: date = None,
-                 use_24h_window: bool = False) -> list[dict]:
-    """
-    Run the O2.5 analysis using a single season of history.
-
-    Args:
-        target_date:     Analyse fixtures on this specific calendar date.
-        use_24h_window:  If True (used by the 8am scheduled job), analyse all
-                         fixtures in the next 24 hours.
-
-    Returns a list of qualifying fixture dicts, sorted:
-      S1 first, S2 second; Selective before Balanced/Volume; then by kick-off.
-    """
-    print(f"\nO2.5 Analysis — season {SEASON}")
-
-    print("  -> Fetching fixtures...", end=" ", flush=True)
-    try:
-        fixtures_df = download_fixtures()
-        print(f"{len(fixtures_df)} rows")
-    except Exception as e:
-        print(f"FAILED ({e})")
-        return []
-
-    day_fixtures, window_label = _select_day_fixtures(fixtures_df, target_date, use_24h_window)
-    if day_fixtures.empty:
-        print(f"  -> No fixtures for {window_label}")
-        return []
-    print(f"  -> {len(day_fixtures)} fixtures · {window_label}")
-
-    leagues_needed = _leagues_needed(day_fixtures)
-    history = _load_history(leagues_needed, download_history)
-
-    return _analyze_fixtures(day_fixtures, history)
-
-
-def o25_lb(target_date: date = None,
-          use_24h_window: bool = False,
-          n_seasons: int = 2) -> list[dict]:
-    """
-    Run the O2.5 analysis using history that spans multiple seasons
-    (this season plus the previous n_seasons - 1), instead of the
-    current-season-only history run_analysis() uses.
-
-    Same signals, same SIGNAL_PARAMS/S3_PARAMS, same fixture selection —
-    the only difference is the lookback window can reach back across a
-    season boundary, so signals can still fire early in a new season when
-    a team hasn't yet played enough current-season games.
-
-    Args:
-        target_date:     Analyse fixtures on this specific calendar date.
-        use_24h_window:  If True, analyse all fixtures in the next 24 hours.
-        n_seasons:       How many seasons of history to pull, most recent
-                         first (default 2 = this season + last season).
-
-    Returns a list of qualifying fixture dicts, sorted the same way as
-    run_analysis().
-    """
-    print(f"\nO2.5 Analysis (long-back, {n_seasons} seasons) — season {SEASON}")
-
-    print("  -> Fetching fixtures...", end=" ", flush=True)
-    try:
-        fixtures_df = download_fixtures()
-        print(f"{len(fixtures_df)} rows")
-    except Exception as e:
-        print(f"FAILED ({e})")
-        return []
-
-    day_fixtures, window_label = _select_day_fixtures(fixtures_df, target_date, use_24h_window)
-    if day_fixtures.empty:
-        print(f"  -> No fixtures for {window_label}")
-        return []
-    print(f"  -> {len(day_fixtures)} fixtures · {window_label}")
-
-    leagues_needed = _leagues_needed(day_fixtures)
-    history = _load_history(
-        leagues_needed,
-        lambda code: download_history_span(code, n_seasons),
-    )
-
-    return _analyze_fixtures(day_fixtures, history)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Signal 3 — BTTS corroboration
-# ─────────────────────────────────────────────────────────────────────────────
-
-def check_signal3(df: pd.DataFrame, home: str, away: str,
-                  fixture_date: date, code: str,
-                  home_odds: float | None,
-                  o25_odds: float | None) -> dict | None:
-    """
-    Evaluate Signal 3 (BTTS form) for a fixture.
-
-    S3 is a first-class signal — it fires in its own right when BTTS form
-    criteria are met, and also corroborates S1/S2 picks on the same fixture.
-
-    Three gates must all pass:
-      1. confidence = home_btts_pct x away_btts_pct x 100  >=  conf_min
-      2. home_odds >= home_odds_min  (filters heavy favourites)
-      3. o25_odds >= o25_floor       (aligned to S2 floor for same league)
-
-    Full lookback required — if either team hasn't played enough home/away
-    games this season the signal returns None. No partial history fallback.
-
-    Returns a result dict if the fixture qualifies, None otherwise.
-    """
-    p = S3_PARAMS.get(code)
-    if p is None:
-        return None  # League not in S3 parameters — skip
-
-    lb = p["lookback"]
-
-    # ── Home BTTS rate in last N home games ───────────────────────────────────
-    h_games = _last_n_home(df, home, fixture_date, lb)
-    if len(h_games) < lb:
-        return None
-    h_btts_pct = ((h_games["FTHG"] > 0) & (h_games["FTAG"] > 0)).mean()
-
-    # ── Away BTTS rate in last N away games ───────────────────────────────────
-    a_games = _last_n_away(df, away, fixture_date, lb)
-    if len(a_games) < lb:
-        return None
-    a_btts_pct = ((a_games["FTHG"] > 0) & (a_games["FTAG"] > 0)).mean()
-
-    # ── Gate 1: confidence threshold ──────────────────────────────────────────
-    confidence = h_btts_pct * a_btts_pct * 100
-    if confidence < p["conf_min"]:
-        return None
-
-    # ── Gate 2: home odds filter ───────────────────────────────────────────────
-    if p["home_odds_min"] is not None:
-        if home_odds is None or home_odds < p["home_odds_min"]:
-            return None
-
-    # ── Gate 3: O2.5 odds floor (aligned to S2 floor for this league) ─────────
-    o25_floor = p["o25_floor"]
-    if o25_floor is not None:
-        if o25_odds is not None and o25_odds < o25_floor:
-            return None
-
-    return {
-        "signal":     "S3",
-        "tier":       "Selective",
-        "h_btts_pct": round(h_btts_pct * 100, 1),
-        "a_btts_pct": round(a_btts_pct * 100, 1),
-        "confidence": round(confidence, 1),
-        "o25_floor":  o25_floor,
-    }
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Telegram formatter
-# ─────────────────────────────────────────────────────────────────────────────
-
-def format_telegram(results: list[dict],
-                    target_date: date = None,
-                    use_24h_window: bool = False) -> str:
-    """
-    Format O2.5 results as a Telegram message.
-
-    S3 can appear in two ways:
-      - As a standalone pick (signal == 'S3') when only BTTS form triggered.
-      - As a corroboration tag (s3 == True) on an S1 or S2 pick where S3
-        also triggered on the same fixture.
-    """
-
-    # Empty result message
-    if not results:
-        if use_24h_window:
-            end = datetime.now() + timedelta(hours=24)
-            label = f"next 24h (until {end.strftime('%d %b %H:%M')})"
-        elif target_date:
-            label = f"{DAY_NAMES[target_date.weekday()]} {target_date.strftime('%d %b %Y')}"
+        home = last_games(results, row["HomeTeam"], "Home", day, p["lookback"])
+        away = last_games(results, row["AwayTeam"], "Away", day, p["lookback"])
+        if key == "S1":
+            detail = check_s1(p, home, away)
+        elif key == "S2":
+            detail = check_s2(p, home, away)
         else:
-            label = "today"
-        return f"*📈 O2.5 Signals*\n_No qualifying fixtures for {label}._"
-
-    # Window label for header
-    if use_24h_window:
-        end = datetime.now() + timedelta(hours=24)
-        window_str = f"Next 24h — until {end.strftime('%d %b %H:%M')}"
-    elif target_date:
-        window_str = f"{DAY_NAMES[target_date.weekday()]} {target_date.strftime('%d %b %Y')}"
-    else:
-        window_str = results[0]["day_name"] + " " + results[0]["date"]
-
-    blocks = [f"*📈 O2.5 Signals — {window_str}*"]
-
-    def _tags(r: dict) -> str:
-        """
-        Build signal tag string.
-        (S3) appended to an S1/S2 tag means BTTS form also qualifies on this
-        fixture — both signals point at the same game, adding conviction.
-        A standalone (S3) tag means only BTTS form triggered.
-        """
-        t = f"({r['signal']})"
-        if r.get("s3"):
-            t += "(S3)"
-        return t
-
-    def _render_group(picks: list, header: str, note: str = "") -> None:
-        if not picks:
-            return
-        blocks.append(f"\n{'─' * 24}\n{header}")
-        if note:
-            blocks.append(f"_{note}_")
-        for r in picks:
-            tags = _tags(r)
-            if r["signal"] == "S1":
-                metrics = f"Home concedes: `{r['home_conc']}`/g · Flags: `{r['flags']}/{r.get('min_flags', 3)}`"
-            elif r["signal"] == "S2":
-                metrics = (
-                    f"Away scored: `{r['away_scored']}`/g · "
-                    f"Away O2.5: `{r['away_overs']}%` · "
-                    f"Home concedes: `{r['home_conc']}`/g"
-                )
-            else:  # S3 standalone
-                metrics = (
-                    f"Home BTTS: `{r['h_btts_pct']}%` · "
-                    f"Away BTTS: `{r['a_btts_pct']}%` · "
-                    f"Confidence: `{r['confidence']}%`"
-                )
-            block = (
-                f"\n*{r['home']} vs {r['away']}* {tags}\n"
-                f"_{r['league']} · {r['kickoff']}_\n"
-                f"{metrics}\n"
-                f"Odds: {r['odds_note']}"
-            )
-            blocks.append(block)
-
-    # S1 — Leaky Home
-    s1_sel = [r for r in results if r["signal"] == "S1" and r["tier"] == "Selective"]
-    s1_oth = [r for r in results if r["signal"] == "S1" and r["tier"] != "Selective"]
-    _render_group(s1_sel, "🏠 *LEAKY HOME — Selective*",        "High ROI tier")
-    _render_group(s1_oth, "🏠 *LEAKY HOME — Balanced/Volume*",  "Good ROI + volume")
-
-    # S2 — Strong Away
-    s2_sel = [r for r in results if r["signal"] == "S2" and r["tier"] == "Selective"]
-    s2_oth = [r for r in results if r["signal"] == "S2" and r["tier"] != "Selective"]
-    _render_group(s2_sel, "✈️ *STRONG AWAY — Selective*",        "Best overall ROI signal")
-    _render_group(s2_oth, "✈️ *STRONG AWAY — Balanced/Volume*",  "Good ROI + volume")
-
-    # S3 — BTTS Form (standalone picks only)
-    s3_sel = [r for r in results if r["signal"] == "S3" and r["tier"] == "Selective"]
-    s3_oth = [r for r in results if r["signal"] == "S3" and r["tier"] != "Selective"]
-    _render_group(s3_sel, "⚽ *BTTS FORM — Selective*",          "Strong BTTS form in both venues")
-    _render_group(s3_oth, "⚽ *BTTS FORM — Balanced/Volume*",    "Good BTTS form")
-
-    # Footer
-    total   = len(results)
-    sel     = sum(1 for r in results if r["tier"] == "Selective")
-    s3_corr = sum(1 for r in results if r.get("s3"))
-    scan_t  = datetime.now().strftime("%H:%M")
-
-    corr_note = f" · {s3_corr} with BTTS corroboration" if s3_corr else ""
-    blocks.append(
-        f"\n🕙 {scan_t} · {total} picks · {sel} selective{corr_note}\n"
-        "_Tags: (S1) Leaky Home · (S2) Strong Away · (S3) BTTS Form_\n"
-        "_(S3) on an S1/S2 pick = BTTS form also qualifies — added conviction_\n"
-        "_/o25 rescan to refresh_"
-    )
-
-    return "\n".join(blocks)
+            detail = check_s3(p, home, away, home_odds)
+        if detail:
+            signals.append({"key": key, "name": name, "tier": p.get("tier"),
+                            "detail": detail, "floor": p["floor"]})
+    return signals
 
 
-def split_telegram_messages(text: str) -> list[str]:
-    """Split a long message into <=4096-char chunks, keeping picks intact."""
-    if len(text) <= TELEGRAM_MAX_LENGTH:
-        return [text]
-    messages, current = [], ""
-    for block in text.split("\n\n"):
-        candidate = f"{current}\n\n{block}" if current else block
-        if len(candidate) <= TELEGRAM_MAX_LENGTH:
-            current = candidate
-        else:
-            if current:
-                messages.append(current)
-            current = block
-    if current:
-        messages.append(current)
-    return messages
+def evaluate(row, results, lookback: bool = False) -> dict | None:
+    """A pick for one fixture, or None. Look-back leaves out what the standard report shows."""
+    signals = find_signals(row, results[results["ThisSeason"]])
+    if lookback:
+        standard = {s["key"] for s in signals}
+        signals = [s for s in find_signals(row, results) if s["key"] not in standard]
+    if not signals:
+        return None
+    return {"league": LEAGUES[row["Div"]], "date": row["Date"].date(), "kickoff": row["Time"],
+            "home": row["HomeTeam"], "away": row["AwayTeam"],
+            "o25_odds": get_odds(row, O25_ODDS_COLS), "signals": signals}
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CLI entry point
-# ─────────────────────────────────────────────────────────────────────────────
+def scan(start: date, end: date, lookback: bool = False) -> Scan:
+    """Check every fixture from start to end inclusive."""
+    fixtures = load_fixtures(start, end, set(S1) | set(S2) | set(S3))
+    out = Scan(fixtures=len(fixtures))
+    for code, rows in fixtures.groupby("Div"):
+        try:
+            results, warnings = load_results(code, seasons=2 if lookback else 1)
+        except Exception as error:
+            print(f"{code}: {error}", file=sys.stderr)
+            out.warnings.append(f"{LEAGUES[code]} not checked: results unavailable")
+            continue
+        out.warnings += warnings
+        out.picks += filter(None, (evaluate(row, results, lookback) for _, row in rows.iterrows()))
+    out.picks.sort(key=lambda p: (p["date"], p["kickoff"], p["league"], p["home"]))
+    return out
+
+
+# ── Telegram messages (HTML) ─────────────────────────────────────────────────
+
+def day_label(day: date) -> str:
+    return day.strftime("%a %d %b")
+
+
+def has_started(pick) -> bool:
+    now = datetime.now(LONDON)
+    return (pick["date"] == now.date() and pick["kickoff"] != "TBC"
+            and pick["kickoff"].zfill(5) <= now.strftime("%H:%M"))
+
+
+def format_match(pick) -> str:
+    started = " (kicked off)" if has_started(pick) else ""
+    return (f"<b>{escape(pick['home'])} v {escape(pick['away'])}</b>\n"
+            f"{pick['kickoff']}{started} · {pick['league']}")
+
+
+def format_footer(result: Scan, noun: str = "picks") -> str:
+    lines = [f"{len(result.picks)} {noun} from {result.fixtures} fixtures"]
+    return "\n".join(lines + [f"⚠️ {escape(w)}" for w in result.warnings])
+
+
+def format_scan(result: Scan, start: date, end: date, lookback: bool = False) -> str:
+    window = day_label(start) if start == end else f"{day_label(start)} to {day_label(end)}"
+    title = "↩️ Look-back extras" if lookback else "📈 Over 2.5"
+    blocks, current_day = [f"<b>{title}: {window}</b>"], None
+    if lookback:
+        blocks[0] += "\nThese only qualify when last season's games are included."
+    if not result.fixtures:
+        blocks.append("No fixtures are listed for these dates yet.")
+    elif not result.picks:
+        blocks.append("Nothing beyond the standard report." if lookback
+                      else "No qualifying matches.")
+
+    for pick in result.picks:
+        lines = []
+        if start != end and pick["date"] != current_day:
+            current_day = pick["date"]
+            lines.append(f"<b>━━ {day_label(current_day)} ━━</b>")
+        lines.append(format_match(pick))
+        for s in pick["signals"]:
+            tier = f", {s['tier']}" if s["tier"] else ""
+            lines.append(f"{s['key']} {s['name']}{tier}: {s['detail']}")
+        floor = min(s["floor"] for s in pick["signals"])
+        lines.append(f"O2.5 odds {pick['o25_odds']:.2f} (min {floor:.2f})" if pick["o25_odds"]
+                     else f"⚠️ No O2.5 price yet: only valid at {floor:.2f} or better")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks + [format_footer(result)])
+
 
 if __name__ == "__main__":
-    import sys
-    arg    = sys.argv[1] if len(sys.argv) > 1 else None
-    target = parse_target_date(arg)
-    print(f"Target: {DAY_NAMES[target.weekday()]} {target.strftime('%d %b %Y')}")
-    results = run_analysis(target_date=target)
-    print(format_telegram(results, target_date=target))
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    first, last = scan_window() if arg == "scan" else (parse_day(arg),) * 2
+    lb = "lb" in sys.argv[2:]
+    print(format_scan(scan(first, last, lb), first, last, lb))
