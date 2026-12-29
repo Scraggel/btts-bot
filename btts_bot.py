@@ -36,7 +36,7 @@ HELP = f"""<b>Commands</b>
 /o25: Over 2.5 picks for today
 /o25lb: extra picks for today that need last season's games
 /scan: both reports for today and the next {o25.SCAN_DAYS_AHEAD} days
-/btts: today's top 10 English matches by BTTS confidence (🥇 high, 🥈 medium conviction)
+/btts: today's top 10 English matches by BTTS confidence (🥇 high conviction)
 
 Add a day to /o25, /o25lb or /btts: <code>tomorrow</code>, <code>saturday</code>, <code>2027-01-02</code> or <code>02-01-2027</code>
 
