@@ -4,7 +4,7 @@ Telegram bot: commands and schedule only. The models live in o25_analysis.py and
   /o25 [day]     Over 2.5 picks for one day (default today), this season's games only
   /o25lb [day]   Extra picks that only qualify with last season's games included
   /scan          Both reports for today and the next few days, same as the scheduled messages
-  /btts [day]    Every English match ranked by BTTS confidence (default today)
+  /btts [day]    Top 10 English matches by BTTS confidence (default today)
   /help          Command list
 """
 
@@ -36,9 +36,9 @@ HELP = f"""<b>Commands</b>
 /o25: Over 2.5 picks for today
 /o25lb: extra picks for today that need last season's games
 /scan: both reports for today and the next {o25.SCAN_DAYS_AHEAD} days
-/btts: today's English matches ranked by BTTS confidence
+/btts: today's top 10 English matches by BTTS confidence (🥇 high, 🥈 medium conviction)
 
-Add a day to /o25, /o25lb or /btts:<code>tomorrow</code>, <code>saturday</code>, <code>2027-01-02</code> or <code>02-01-2027</code>
+Add a day to /o25, /o25lb or /btts: <code>tomorrow</code>, <code>saturday</code>, <code>2027-01-02</code> or <code>02-01-2027</code>
 
 <b>Over 2.5 signals</b>
 S1 Leaky Home: home side concedes a lot
