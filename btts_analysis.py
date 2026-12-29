@@ -1,25 +1,28 @@
 """
-Both Teams To Score ranking: the 10 most likely matches in the top English leagues.
+Both Teams To Score ranking: the top 10 matches in the English leagues.
 
 Confidence = home BTTS rate (last 7 home) x away BTTS rate (last 7 away), this season only.
-🥇 marks high conviction: home 6+/7, away 5+/7 and home odds of 2.30 or more.
+🥇 marks high conviction: home 6+/7, away 5+/7 and home odds at or above the league's floor.
 
-This is a ranking to browse, not a signal. S3 in o25_analysis.py has its own settings per league.
-Run from the command line:  python btts_analysis.py [today|tomorrow|saturday|2027-01-02]
+This is a list to browse. The data has no BTTS odds, so profit is untested. Over 2.5 signals are
+in o25_analysis.py.
+
+Run from the command line:  python btts_analysis.py [today|tomorrow|saturday|2027-01-02|week]
 """
 
 import sys
-from datetime import date
+from datetime import date, timedelta
 
 from o25_analysis import (
-    LEAGUES, Scan, btts_rate, day_label, format_footer, format_match, get_odds,
-    last_games, load_fixtures, load_results, parse_day,
+    LEAGUES, Scan, btts_count, day_label, format_footer, format_match, get_odds,
+    last_games, load_fixtures, load_results, parse_day, today,
 )
 
-BTTS_LEAGUES = ["E0", "E1", "E2", "E3"]    # any code from LEAGUES can be added
 LOOKBACK = 7
 SHOW = 10
-HIGH_HOME, HIGH_AWAY, HIGH_HOME_ODDS = 6, 5, 2.3
+HIGH_HOME, HIGH_AWAY = 6, 5
+# Leagues covered, with the lowest home odds for a gold. League Two golds did as well without one.
+HIGH_HOME_ODDS = {"E0": 2.3, "E1": 2.3, "E2": 2.3, "E3": 1.0}
 HOME_ODDS_COLS = ["B365H", "PSH", "AvgH", "BWH", "IWH"]
 
 
@@ -29,18 +32,23 @@ def evaluate(row, results) -> dict | None:
     away = last_games(results, row["AwayTeam"], "Away", day, LOOKBACK)
     if home is None or away is None:
         return None
-    home_n, away_n = round(btts_rate(home) * LOOKBACK), round(btts_rate(away) * LOOKBACK)
+    home_n, away_n = btts_count(home), btts_count(away)
     home_odds = get_odds(row, HOME_ODDS_COLS)
     gold = (home_n >= HIGH_HOME and away_n >= HIGH_AWAY
-            and (home_odds or 0) >= HIGH_HOME_ODDS)
+            and (home_odds or 0) >= HIGH_HOME_ODDS[row["Div"]])
     return {"league": LEAGUES[row["Div"]], "date": day, "kickoff": row["Time"],
             "home": row["HomeTeam"], "away": row["AwayTeam"], "home_odds": home_odds,
             "home_n": home_n, "away_n": away_n, "gold": gold,
             "confidence": home_n * away_n / LOOKBACK ** 2 * 100}
 
 
-def scan(day: date) -> Scan:
-    fixtures = load_fixtures(day, day, BTTS_LEAGUES)
+def week_window() -> tuple[date, date]:
+    """Today to Sunday."""
+    return today(), today() + timedelta(days=6 - today().weekday())
+
+
+def scan(start: date, end: date) -> Scan:
+    fixtures = load_fixtures(start, end, HIGH_HOME_ODDS)
     out, short = Scan(fixtures=len(fixtures)), 0
     for code, rows in fixtures.groupby("Div"):
         try:
@@ -55,22 +63,27 @@ def scan(day: date) -> Scan:
     if short:
         out.warnings.append(f"{short} not ranked: a team has under {LOOKBACK} home or away games")
     # On equal confidence, golds go first.
-    out.picks.sort(key=lambda p: (-p["confidence"], not p["gold"], p["kickoff"], p["home"]))
+    out.picks.sort(key=lambda p: (-p["confidence"], not p["gold"], p["date"], p["kickoff"],
+                                  p["home"]))
     return out
 
 
-def format_scan(result: Scan, day: date) -> str:
-    blocks = [f"<b>⚽ BTTS top {SHOW}: {day_label(day)}</b>\n🥇 High conviction"]
+def format_scan(result: Scan, start: date, end: date) -> str:
+    window = day_label(start) if start == end else f"{day_label(start)} to {day_label(end)}"
+    blocks = [f"<b>⚽ BTTS top {SHOW}: {window}</b>\n🥇 High conviction"]
     if not result.fixtures:
-        blocks.append("No fixtures are listed for this date yet.")
+        blocks.append("No fixtures are listed for these dates yet.")
     for rank, p in enumerate(result.picks[:SHOW], 1):
+        day = "" if start == end else f" · {day_label(p['date'])}"
         odds = f"{p['home_odds']:.2f}" if p["home_odds"] else "not available"
-        blocks.append(f"{rank}. {'🥇 ' if p['gold'] else ''}{p['confidence']:.0f}% {format_match(p)}\n"
+        blocks.append(f"{rank}. {'🥇 ' if p['gold'] else ''}{p['confidence']:.0f}% "
+                      f"{format_match(p)}{day}\n"
                       f"BTTS home {p['home_n']}/{LOOKBACK}, away {p['away_n']}/{LOOKBACK} "
                       f"· home odds {odds}")
     return "\n\n".join(blocks + [format_footer(result, "ranked")])
 
 
 if __name__ == "__main__":
-    target = parse_day(sys.argv[1] if len(sys.argv) > 1 else "")
-    print(format_scan(scan(target), target))
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    first, last = week_window() if arg == "week" else (parse_day(arg),) * 2
+    print(format_scan(scan(first, last), first, last))

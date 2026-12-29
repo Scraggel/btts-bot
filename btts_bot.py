@@ -4,7 +4,8 @@ Telegram bot: commands and schedule only. The models live in o25_analysis.py and
   /o25 [day]     Over 2.5 picks for one day (default today), this season's games only
   /o25lb [day]   Extra picks that only qualify with last season's games included
   /scan          Both reports for today and the next few days, same as the scheduled messages
-  /btts [day]    Top 10 English matches by BTTS confidence (default today)
+  /btts [day]    Top 10 English matches by BTTS record (default today)
+  /btts week     The same for today to Sunday
   /help          Command list
 """
 
@@ -36,7 +37,8 @@ HELP = f"""<b>Commands</b>
 /o25: Over 2.5 picks for today
 /o25lb: extra picks for today that need last season's games
 /scan: both reports for today and the next {o25.SCAN_DAYS_AHEAD} days
-/btts: today's top 10 English matches by BTTS confidence (🥇 high conviction)
+/btts: today's top 10 English matches by BTTS record (🥇 high conviction)
+/btts week: the same for today to Sunday
 
 Add a day to /o25, /o25lb or /btts: <code>tomorrow</code>, <code>saturday</code>, <code>2027-01-02</code> or <code>02-01-2027</code>
 
@@ -44,6 +46,7 @@ Add a day to /o25, /o25lb or /btts: <code>tomorrow</code>, <code>saturday</code>
 S1 Leaky Home: home side concedes a lot
 S2 Strong Away: away side scores a lot, home side concedes
 S3 BTTS Form: both teams' games usually see both score
+S4 Home Form: both teams score often and the home side is winning points (on trial)
 
 /scan is sent automatically on Tuesday 14:00 and Friday 18:00."""
 
@@ -73,8 +76,8 @@ def o25_report(start, end, lookback=False) -> str:
     return o25.format_scan(o25.scan(start, end, lookback), start, end, lookback)
 
 
-def btts_report(day) -> str:
-    return btts.format_scan(btts.scan(day), day)
+def btts_report(start, end) -> str:
+    return btts.format_scan(btts.scan(start, end), start, end)
 
 
 async def reply_with(update, context, report, *args) -> None:
@@ -108,8 +111,10 @@ async def cmd_o25lb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_btts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if day := await day_from(update, context):
-        await reply_with(update, context, btts_report, day)
+    if [arg.lower() for arg in context.args or []] == ["week"]:
+        await reply_with(update, context, btts_report, *btts.week_window())
+    elif day := await day_from(update, context):
+        await reply_with(update, context, btts_report, day, day)
 
 
 async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

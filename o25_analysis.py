@@ -1,14 +1,15 @@
 """
 Over 2.5 goals engine, plus the data and date helpers shared with btts_analysis.py.
 
-Every fixture is checked against three independent signals:
+Every fixture is checked against four independent signals:
   S1 Leaky Home   home side concedes enough, plus a minimum number of supporting flags
   S2 Strong Away  away side scores and goes over, home side concedes (all three needed)
   S3 BTTS Form    both sides' BTTS rates multiplied together, plus a home odds minimum
+  S4 Home Form    both sides' BTTS counts, plus points won by the home side in its home games
 
 A match is reported once, listing every signal it triggers. There are two reports:
   Standard   this season's games only
-  Look-back  only the extra signals that appear once last season's games are allowed too
+  Look-back  only the extra signals that appear once last season's games are allowed too (not S4)
 
 Run from the command line:  python o25_analysis.py [today|tomorrow|friday|2027-01-02|scan] [lb]
 """
@@ -82,6 +83,15 @@ S3 = {code: dict(zip(S3_COLS, row)) for code, row in {
     "I1":  (7, 45, 2.3, 1.90),
     "SP1": (7, 50, 2.3, 1.85),
     "B1":  (8, 50, 2.3, 1.85),
+}.items()}
+
+# On trial, English leagues only so far. No odds floor: tested, and it did not help.
+S4_COLS = ("lookback", "home_btts", "away_btts", "home_points", "floor")
+S4 = {code: dict(zip(S4_COLS, row)) for code, row in {
+    "E0": (6, 4, 5, 12, 0),
+    "E1": (6, 5, 4, 10, 0),
+    "E2": (6, 5, 4, 12, 0),
+    "E3": (6, 4, 5, 12, 0),
 }.items()}
 
 
@@ -205,9 +215,18 @@ def btts_rate(games) -> float:
     return ((games["FTHG"] > 0) & (games["FTAG"] > 0)).mean()
 
 
+def btts_count(games) -> int:
+    return int(((games["FTHG"] > 0) & (games["FTAG"] > 0)).sum())
+
+
+def home_points(games) -> int:
+    """Points won by the home side across these games."""
+    return int(3 * (games["FTHG"] > games["FTAG"]).sum() + (games["FTHG"] == games["FTAG"]).sum())
+
+
 # ── Signals: each takes the two teams' recent venue games and returns a summary or None ──
 
-def check_s1(p, home, away) -> str | None:
+def check_s1(p, home, away, home_odds=None) -> str | None:
     if home is None or home["FTAG"].mean() < p["home_concedes"]:
         return None
     total = home["FTHG"] + home["FTAG"]
@@ -225,7 +244,7 @@ def check_s1(p, home, away) -> str | None:
             f"{sum(flags)} of 5 flags (needs {p['min_flags']})")
 
 
-def check_s2(p, home, away) -> str | None:
+def check_s2(p, home, away, home_odds=None) -> str | None:
     if home is None or away is None:
         return None
     if (away["FTAG"].mean() < p["away_scored"] or overs_rate(away) < p["away_overs"]
@@ -235,7 +254,7 @@ def check_s2(p, home, away) -> str | None:
             f"home concedes {home['FTAG'].mean():.2f}/g")
 
 
-def check_s3(p, home, away, home_odds) -> str | None:
+def check_s3(p, home, away, home_odds=None) -> str | None:
     if home is None or away is None:
         return None
     confidence = btts_rate(home) * btts_rate(away) * 100
@@ -247,7 +266,24 @@ def check_s3(p, home, away, home_odds) -> str | None:
             f"confidence {confidence:.0f}%")
 
 
-SIGNALS = {"S1": ("Leaky Home", S1), "S2": ("Strong Away", S2), "S3": ("BTTS Form", S3)}
+def check_s4(p, home, away, home_odds=None) -> str | None:
+    if home is None or away is None:
+        return None
+    home_n, away_n, won = btts_count(home), btts_count(away), home_points(home)
+    if home_n < p["home_btts"] or away_n < p["away_btts"] or won < p["home_points"]:
+        return None
+    n = p["lookback"]
+    return f"BTTS home {home_n}/{n}, away {away_n}/{n}, home points {won}/{3 * n}"
+
+
+SIGNALS = {    # key: (name, settings by league, check)
+    "S1": ("Leaky Home", S1, check_s1),
+    "S2": ("Strong Away", S2, check_s2),
+    "S3": ("BTTS Form", S3, check_s3),
+    "S4": ("Home Form", S4, check_s4),
+}
+SIGNAL_LEAGUES = sorted({code for _, params, _ in SIGNALS.values() for code in params})
+NOT_IN_LOOKBACK = {"S4"}    # its extra look-back picks did much worse (+7% against +38%)
 
 
 def find_signals(row, results) -> list[dict]:
@@ -256,20 +292,14 @@ def find_signals(row, results) -> list[dict]:
     o25_odds, home_odds = get_odds(row, O25_ODDS_COLS), get_odds(row, HOME_ODDS_COLS)
     signals = []
 
-    for key, (name, params) in SIGNALS.items():
+    for key, (name, params, check) in SIGNALS.items():
         p = params.get(code)
         # A missing O2.5 price does not block a pick; it is flagged in the message instead.
         if p is None or (o25_odds is not None and o25_odds < p["floor"]):
             continue
         home = last_games(results, row["HomeTeam"], "Home", day, p["lookback"])
         away = last_games(results, row["AwayTeam"], "Away", day, p["lookback"])
-        if key == "S1":
-            detail = check_s1(p, home, away)
-        elif key == "S2":
-            detail = check_s2(p, home, away)
-        else:
-            detail = check_s3(p, home, away, home_odds)
-        if detail:
+        if detail := check(p, home, away, home_odds):
             signals.append({"key": key, "name": name, "tier": p.get("tier"),
                             "detail": detail, "floor": p["floor"]})
     return signals
@@ -279,8 +309,8 @@ def evaluate(row, results, lookback: bool = False) -> dict | None:
     """A pick for one fixture, or None. Look-back leaves out what the standard report shows."""
     signals = find_signals(row, results[results["ThisSeason"]])
     if lookback:
-        standard = {s["key"] for s in signals}
-        signals = [s for s in find_signals(row, results) if s["key"] not in standard]
+        skip = {s["key"] for s in signals} | NOT_IN_LOOKBACK
+        signals = [s for s in find_signals(row, results) if s["key"] not in skip]
     if not signals:
         return None
     return {"league": LEAGUES[row["Div"]], "date": row["Date"].date(), "kickoff": row["Time"],
@@ -290,7 +320,7 @@ def evaluate(row, results, lookback: bool = False) -> dict | None:
 
 def scan(start: date, end: date, lookback: bool = False) -> Scan:
     """Check every fixture from start to end inclusive."""
-    fixtures = load_fixtures(start, end, set(S1) | set(S2) | set(S3))
+    fixtures = load_fixtures(start, end, SIGNAL_LEAGUES)
     out = Scan(fixtures=len(fixtures))
     for code, rows in fixtures.groupby("Div"):
         try:
@@ -350,8 +380,9 @@ def format_scan(result: Scan, start: date, end: date, lookback: bool = False) ->
             tier = f", {s['tier']}" if s["tier"] else ""
             lines.append(f"{s['key']} {s['name']}{tier}: {s['detail']}")
         floor = min(s["floor"] for s in pick["signals"])
-        lines.append(f"O2.5 odds {pick['o25_odds']:.2f} (min {floor:.2f})" if pick["o25_odds"]
-                     else f"⚠️ No O2.5 price yet: only valid at {floor:.2f} or better")
+        minimum = f"min {floor:.2f}" if floor else "no minimum"
+        lines.append(f"O2.5 odds {pick['o25_odds']:.2f} ({minimum})" if pick["o25_odds"]
+                     else f"⚠️ No O2.5 price yet ({minimum})")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks + [format_footer(result)])
 
