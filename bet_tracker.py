@@ -2,7 +2,7 @@
 Bet tracker: stores the bets you log and reports profit and loss. You enter every result yourself.
 
 A bet records the match as you typed it, market, odds taken, pounds staked and the signals behind
-it. The unit size is saved with each bet, so changing it later does not rewrite old results.
+it. Profit is shown two ways: in pounds, and at level stakes, where every bet counts as 1 unit.
 
 Bets live in one SQLite file. On Railway it must sit on a volume, or every deploy would erase it.
 """
@@ -22,7 +22,6 @@ from o25_analysis import day_label, parse_day, today
 SIGNALS = ("S1", "S2", "S3", "S4", "GOLD", "NONE")
 MARKETS = {"o2.5": "Over 2.5", "btts": "BTTS"}
 RESULTS = ("won", "lost", "void")
-DEFAULT_UNIT = 1000        # pence
 
 BET_HELP = ("Use: <code>/bet match odds stake signals</code>\n"
             "For example <code>/bet cambridge 1.75 10 s4</code>\n"
@@ -55,8 +54,10 @@ def database():
         db.execute("""CREATE TABLE IF NOT EXISTS tracked_bets (
             id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, match TEXT NOT NULL,
             market TEXT NOT NULL, signals TEXT NOT NULL, odds REAL NOT NULL,
-            stake INTEGER NOT NULL, unit INTEGER NOT NULL, result TEXT)""")
-        db.execute("CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value INTEGER)")
+            stake INTEGER NOT NULL, result TEXT)""")
+        # The first version saved a unit size with each bet. Remove it, keeping the bets.
+        if "unit" in [c["name"] for c in db.execute("PRAGMA table_info(tracked_bets)")]:
+            db.execute("ALTER TABLE tracked_bets DROP COLUMN unit")
         with db:               # commit, or roll back on an error
             yield db
     finally:
@@ -75,16 +76,9 @@ def pounds(pence: int, sign: bool = False) -> str:
     return f"{mark}£{abs(pence) / 100:,.2f}"
 
 
-def current_unit(db) -> int:
-    row = db.execute("SELECT value FROM settings WHERE name = 'unit'").fetchone()
-    return row["value"] if row else DEFAULT_UNIT
-
-
-def set_unit(text: str) -> str:
-    with database() as db:
-        if text:
-            db.execute("INSERT OR REPLACE INTO settings VALUES ('unit', ?)", (to_pence(text),))
-        return f"1 unit = {pounds(current_unit(db))}" + (" for new bets" if text else "")
+def units(bet) -> float:
+    """Profit at level stakes of 1 unit. Open and void bets are 0."""
+    return {"won": bet["odds"] - 1, "lost": -1}.get(bet["result"], 0)
 
 
 # ── Reading a bet ────────────────────────────────────────────────────────────
@@ -144,18 +138,17 @@ def describe(bet) -> str:
     return (f"#{bet['id']} <b>{escape(bet['match'])}</b>, "
             f"{day_label(date.fromisoformat(bet['day']))} {bet['day'][:4]}\n"
             f"{MARKETS[bet['market']]} at {bet['odds']:.2f} · "
-            f"{pounds(bet['stake'])} ({bet['stake'] / bet['unit']:.2f}u) · {signals}")
+            f"{pounds(bet['stake'])} · {signals}")
 
 
 def outcome(bet) -> str:
     icon = {"won": "✅", "lost": "❌", "void": "➖"}[bet["result"]]
-    return f"{icon} {bet['result'].title()}: {pounds(profit(bet), sign=True)}"
+    return f"{icon} {bet['result'].title()}: {pounds(profit(bet), sign=True)} ({units(bet):+.2f}u)"
 
 
 def add_bet(text: str) -> str:
     bet = parse_bet(text)
     with database() as db:
-        bet["unit"] = current_unit(db)
         bet_id = db.execute(f"INSERT INTO tracked_bets ({', '.join(bet)}) "
                             f"VALUES (:{', :'.join(bet)})", bet).lastrowid
         saved = get_bet(db, str(bet_id))
@@ -197,15 +190,15 @@ def settle(result: str, text: str) -> str:
 
 
 def totals(bets) -> str:
-    """One line for a group of settled bets. Void bets are left out of everything."""
+    """Two lines for a group of settled bets. Void bets are left out of everything."""
     bets = [b for b in bets if b["result"] in ("won", "lost")]
     if not bets:
         return "no settled bets"
     money, staked = sum(map(profit, bets)), sum(b["stake"] for b in bets)
-    units = sum(profit(b) / b["unit"] for b in bets)
-    won = sum(b["result"] == "won" for b in bets)
-    return (f"<b>{pounds(money, sign=True)}</b> ({units:+.2f}u) · {won}/{len(bets)} won · "
-            f"{money / staked:+.1%} on {pounds(staked)}")
+    level, won = sum(map(units, bets)), sum(b["result"] == "won" for b in bets)
+    return (f"{won}/{len(bets)} won\n"
+            f"Your stakes: <b>{pounds(money, sign=True)}</b> ({money / staked:+.1%})\n"
+            f"Level stakes: <b>{level:+.2f}u</b> ({level / len(bets):+.1%})")
 
 
 def parse_month(word: str) -> str | None:
@@ -246,17 +239,17 @@ def pnl(text: str = "") -> str:
         for signal in SIGNALS:
             group = [b for b in bets if signal in b["signals"].split("+")]
             if group:
-                lines.append(f"{signal.title()}: {totals(group)}")
+                lines.append(f"<b>{signal.title()}</b>: {totals(group)}")
         if lines:
-            blocks.append("<b>By signal</b>\n" + "\n".join(lines))
+            blocks += ["<b>━━ By signal ━━</b>", *lines]
         if any("+" in b["signals"] for b in bets):
-            blocks[-1] += "\nA bet with two signals counts under both."
+            blocks.append("A bet with two signals counts under both.")
     if not month:
         months = sorted({b["day"][:7] for b in bets if b["result"] in ("won", "lost")})
         if len(months) > 1:
-            blocks.append("<b>By month</b>\n" + "\n".join(
-                f"{m}: {totals([b for b in bets if b['day'].startswith(m)])}"
-                for m in months[-12:]))
+            blocks.append("<b>━━ By month ━━</b>")
+            blocks += [f"<b>{m}</b>: {totals([b for b in bets if b['day'].startswith(m)])}"
+                       for m in months[-12:]]
     if waiting := [b for b in bets if b["result"] is None]:
         blocks.append(f"{len(waiting)} open, {pounds(sum(b['stake'] for b in waiting))} staked")
     return "\n\n".join(blocks)
@@ -282,13 +275,13 @@ def export_csv(_: str = "") -> bytes:
         bets = db.execute("SELECT * FROM tracked_bets ORDER BY day, id").fetchall()
     out = io.StringIO()
     sheet = csv.writer(out)
-    sheet.writerow(["id", "date", "match", "market", "signals", "odds", "stake £", "unit £",
-                    "result", "profit £", "profit units"])
+    sheet.writerow(["id", "date", "match", "market", "signals", "odds", "stake £",
+                    "result", "profit £", "level stakes units"])
     for b in bets:
         money = ["", ""]
         if b["result"]:
-            money = [f"{profit(b) / 100:.2f}", f"{profit(b) / b['unit']:.2f}"]
+            money = [f"{profit(b) / 100:.2f}", f"{units(b):.2f}"]
         sheet.writerow([b["id"], b["day"], b["match"], MARKETS[b["market"]], b["signals"],
-                        b["odds"], f"{b['stake'] / 100:.2f}", f"{b['unit'] / 100:.2f}",
+                        b["odds"], f"{b['stake'] / 100:.2f}",
                         b["result"] or "open", *money])
     return out.getvalue().encode("utf-8-sig")

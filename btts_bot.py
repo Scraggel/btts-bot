@@ -15,7 +15,6 @@ Bet tracker, for the owner only:
   /bets                       Open bets and the last 10 settled
   /won 12, /lost 12, /void 12 Enter or correct a result (several numbers at once is fine)
   /delete 12                  Remove a bet
-  /unit [10]                  Show or set the unit size in pounds
   /export                     Every bet as a spreadsheet file
 """
 
@@ -65,11 +64,10 @@ S4 Home Form: both teams score often and the home side is winning points (on tri
 
 <b>Bet tracker</b>
 <code>/bet cambridge 1.75 10 s4</code>: log match, odds, pounds, signals. For an old bet, add its date and result: <code>14-11-2026 won</code>
-/pnl: profit and loss. Add a signal or month: <code>/pnl s4 dec</code>
+/pnl: profit in pounds and at level stakes (1 unit a bet). Add a signal or month: <code>/pnl s4 dec</code>
 /bets: open bets and the last 10 settled
 <code>/won 12</code>, <code>/lost 12</code> or <code>/void 12</code>: enter a result
 <code>/delete 12</code>: remove a bet
-<code>/unit 10</code>: set the unit size in pounds
 /export: every bet as a spreadsheet file"""
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
@@ -203,7 +201,7 @@ def main() -> None:
         "bet": tracker.add_bet, "pnl": tracker.pnl, "bets": tracker.list_bets,
         "won": partial(tracker.settle, "won"), "lost": partial(tracker.settle, "lost"),
         "void": partial(tracker.settle, "void"), "delete": tracker.delete_bet,
-        "unit": tracker.set_unit, "export": tracker.export_csv,
+        "export": tracker.export_csv,
     }.items():
         app.add_handler(CommandHandler(name, tracker_command(action), filters.UpdateType.MESSAGE))
     for day, at in SCHEDULE:
