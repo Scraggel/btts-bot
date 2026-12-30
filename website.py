@@ -315,6 +315,21 @@ input,button{font:inherit;width:100%;padding:12px;border-radius:6px;border:1px s
 margin-top:10px;background:var(--card);color:var(--ink)}
 button{background:var(--amber);color:#2a0d2e;border:0;font-weight:750;cursor:pointer}
 button:hover{background:#ffc66e}
+.boxes{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px;margin:18px 0}
+.box{display:grid;position:relative;background:var(--card);border:2px solid var(--hue);
+border-radius:6px;cursor:pointer;--hue:var(--violet)}
+.box.S1{--hue:var(--amber)}.box.S2{--hue:var(--pink)}.box.S3{--hue:var(--cyan)}
+.box input{position:absolute;width:1px;height:1px;margin:0;padding:0;opacity:0}
+.box:has(:focus-visible){outline:3px solid var(--ink);outline-offset:3px}
+.face,.detail{grid-area:1/1;display:flex;flex-direction:column;justify-content:center;gap:8px;
+padding:18px;transition:opacity .15s}
+.face{text-align:center;align-items:center}
+.face b{font:400 2.6rem/1.3 Arcade,monospace;color:var(--hue)}
+.detail{opacity:0;font-size:.94rem}
+.box :focus-visible~.face{opacity:0}
+.box :focus-visible~.detail{opacity:1}
+@media(hover:hover){.box:hover .face{opacity:0}.box:hover .detail{opacity:1}}
+@media(hover:none){.box :checked~.face{opacity:0}.box :checked~.detail{opacity:1}}
 form{max-width:340px;margin-top:18px}
 """
 
@@ -444,6 +459,8 @@ def past_page() -> str:
 
 
 def signed(value: float) -> str:
+    if not value:
+        return "0.00"
     return f'<span class="{"lost" if value < 0 else "won"}">{value:+.2f}</span>'
 
 
@@ -452,7 +469,7 @@ def pnl_table(first: str, groups: list[tuple[str, list[dict]]]) -> str:
     for name, picks in groups:
         won, total = sum(p["status"] == "won" for p in picks), sum(map(units, picks))
         rows += (f"<tr><td>{escape(name)}</td><td>{won}/{len(picks)}</td><td>{signed(total)}</td>"
-                 f"<td>{total / len(picks):+.0%}</td></tr>")
+                 f"<td>{f'{total / len(picks):+.0%}' if picks else '-'}</td></tr>")
     return (f'<table><tr><th scope="col">{first}</th><th scope="col">Won</th>'
             f'<th scope="col">Units</th><th scope="col">Return</th></tr>{rows}</table>')
 
@@ -479,7 +496,7 @@ def pnl_page() -> str:
                     f'<p>{won} of {len(done)} won, a return of {total / len(done):+.1%}</p></div>')
         by_signal = [(f"{key} {SIGNALS[key][0]}", [p for p in done if key in p["keys"]])
                      for key in SIGNALS]
-        body.append("<h2>By signal</h2>" + pnl_table("Signal", [g for g in by_signal if g[1]]))
+        body.append("<h2>By signal</h2>" + pnl_table("Signal", by_signal))
         if any(len(p["keys"]) > 1 for p in done):
             body.append('<p class="soft">A pick with two signals counts under both.</p>')
         months = sorted({p["date"][:7] for p in done}, reverse=True)
@@ -522,18 +539,20 @@ def signals_page() -> str:
         short, detail = SIGNAL_NOTES.get(key, ("", ""))
         leagues = ", ".join(LEAGUES[code] + (f" ({p['floor']:.2f}+)" if p["floor"] else "")
                             for code, p in settings.items())
-        cards += (f'<div class="card"><p>{tag(key)}'
-                  f'<strong>{escape(name)}</strong></p><p>{escape(short)}</p>'
-                  f'<p class="soft">{escape(detail)}</p>'
-                  f'<p class="soft"><strong>Leagues:</strong> {escape(leagues)}</p></div>')
+        cards += (f'<label class="box {escape(key)}"><input type="checkbox" '
+                  f'aria-label="Show the detail for {escape(name)}"><span class="face">'
+                  f'<b>{escape(key)}</b><strong>{escape(name)}</strong>'
+                  f'<span class="soft">{escape(short)}</span></span>'
+                  f'<span class="detail"><span>{escape(detail)}</span><span class="soft">'
+                  f'<strong>Leagues:</strong> {escape(leagues)}</span></span></label>')
     return layout("Signals", '<h1>What the signals mean</h1><p>Every fixture is checked against '
                   'four signals. Each one looks for matches likely to have 3 or more goals, which '
-                  'is what over 2.5 means. A match can trigger more than one.</p>'
+                  'is what over 2.5 means. Hover over a box for the detail, or tap it on a phone.</p>'
+                  f'<div class="boxes">{cards}</div>'
                   '<p class="soft">BTTS means both teams to score. A number after a league is the '
-                  'shortest over 2.5 odds that still count as a pick there.</p>' + cards
-                  + '<div class="card"><p><strong>Look-back extras</strong></p><p class="soft">Picks '
-                  'that only qualify when last season\'s games are included, which mostly happens '
-                  'early in a season.</p></div>', "/signals")
+                  'shortest over 2.5 odds that still count as a pick there.</p>'
+                  '<p class="soft">Look-back extras are picks that only qualify when last season\'s '
+                  'games are included, which mostly happens early in a season.</p>', "/signals")
 
 
 def login_page(message: str = "") -> str:
