@@ -1,6 +1,6 @@
 """
 Telegram bot: commands and schedule only. The models live in o25_analysis.py and btts_analysis.py,
-and the bet tracker in bet_tracker.py.
+the bet tracker in bet_tracker.py and the website in website.py.
 
   /o25 [day]     Over 2.5 picks for one day (default today), this season's games only
   /o25lb [day]   Extra picks that only qualify with last season's games included
@@ -16,6 +16,9 @@ Bet tracker, for the owner only:
   /won 12, /lost 12, /void 12 Enter or correct a result (several numbers at once is fine)
   /delete 12                  Remove a bet
   /export                     Every bet as a spreadsheet file
+
+Website, for the owner only:
+  /publish                    Scan now and put it on the website (scheduled scans go on by themselves)
 """
 
 import asyncio
@@ -32,6 +35,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes, filters
 import bet_tracker as tracker
 import btts_analysis as btts
 import o25_analysis as o25
+import website
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BTTS_BOT_TOKEN", "")
@@ -68,7 +72,10 @@ S4 Home Form: both teams score often and the home side is winning points (on tri
 /bets: open bets and the last 10 settled
 <code>/won 12</code>, <code>/lost 12</code> or <code>/void 12</code>: enter a result
 <code>/delete 12</code>: remove a bet
-/export: every bet as a spreadsheet file"""
+/export: every bet as a spreadsheet file
+
+<b>Website</b>
+/publish: scan now and put it on the website"""
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines include the bot token
@@ -164,6 +171,16 @@ def tracker_command(action):
     return handler
 
 
+def publish(_: str = "") -> str:
+    """Run a scan now and save it for the website."""
+    window = o25.scan_window()
+    standard, extras = o25.scan(*window), o25.scan(*window, True)
+    if not standard.fixtures:
+        return "No fixtures are listed yet, so nothing was published."
+    website.save_scan(*window, standard, extras)
+    return f"🌐 Published: {len(standard.picks)} picks and {len(extras.picks)} look-back extras."
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(HELP, parse_mode="HTML")
 
@@ -178,6 +195,10 @@ async def scheduled_scan(context: ContextTypes.DEFAULT_TYPE) -> None:
             extras = await asyncio.to_thread(o25.scan, *window, True)
             texts = [o25.format_scan(standard, *window), o25.format_scan(extras, *window, True)]
             if standard.fixtures:
+                try:
+                    await asyncio.to_thread(website.save_scan, *window, standard, extras)
+                except Exception:      # the Telegram messages still go out
+                    log.exception("Could not save the scan for the website")
                 break
         except Exception:
             log.exception("Scheduled scan attempt %s failed", attempt)
@@ -202,10 +223,12 @@ def main() -> None:
         "won": partial(tracker.settle, "won"), "lost": partial(tracker.settle, "lost"),
         "void": partial(tracker.settle, "void"), "delete": tracker.delete_bet,
         "export": tracker.export_csv,
+        "publish": publish,
     }.items():
         app.add_handler(CommandHandler(name, tracker_command(action), filters.UpdateType.MESSAGE))
     for day, at in SCHEDULE:
         app.job_queue.run_daily(scheduled_scan, time=at, days=(day,))
+    website.start(BOT_TOKEN)
     log.info("Bot started")
     app.run_polling()
 
