@@ -1,5 +1,6 @@
 """
-Telegram bot: commands and schedule only. The models live in o25_analysis.py and btts_analysis.py.
+Telegram bot: commands and schedule only. The models live in o25_analysis.py and btts_analysis.py,
+and the bet tracker in bet_tracker.py.
 
   /o25 [day]     Over 2.5 picks for one day (default today), this season's games only
   /o25lb [day]   Extra picks that only qualify with last season's games included
@@ -7,6 +8,15 @@ Telegram bot: commands and schedule only. The models live in o25_analysis.py and
   /btts [day]    Top 10 English matches by BTTS record (default today)
   /btts week     The same for today to Sunday
   /help          Command list
+
+Bet tracker, for the owner only:
+  /bet cambridge 1.75 10 s4   Log a bet: match, odds, pounds, signals
+  /pnl [s4] [dec]             Profit and loss, optionally by signal or month
+  /bets                       Open bets and the last 10 settled
+  /won 12, /lost 12, /void 12 Enter or correct a result (several numbers at once is fine)
+  /delete 12                  Remove a bet
+  /unit [10]                  Show or set the unit size in pounds
+  /export                     Every bet as a spreadsheet file
 """
 
 import asyncio
@@ -14,17 +24,20 @@ import logging
 import os
 import sys
 from datetime import time
+from functools import partial
 
 from dotenv import load_dotenv
 from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, ContextTypes, filters
 
+import bet_tracker as tracker
 import btts_analysis as btts
 import o25_analysis as o25
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BTTS_BOT_TOKEN", "")
 CHAT_ID = os.getenv("BTTS_CHAT_ID", "")
+OWNER_ID = os.getenv("BTTS_OWNER_ID") or CHAT_ID    # only needed if CHAT_ID is a group
 
 # (day, London time). Day numbers are python-telegram-bot v20+: 0 = Sunday, 2 = Tuesday, 5 = Friday.
 SCHEDULE = [(2, time(14, 0, tzinfo=o25.LONDON)), (5, time(18, 0, tzinfo=o25.LONDON))]
@@ -48,7 +61,16 @@ S2 Strong Away: away side scores a lot, home side concedes
 S3 BTTS Form: both teams' games usually see both score
 S4 Home Form: both teams score often and the home side is winning points (on trial)
 
-/scan is sent automatically on Tuesday 14:00 and Friday 18:00."""
+/scan is sent automatically on Tuesday 14:00 and Friday 18:00.
+
+<b>Bet tracker</b>
+<code>/bet cambridge 1.75 10 s4</code>: log match, odds, pounds, signals. For an old bet, add its date and result: <code>14-11-2026 won</code>
+/pnl: profit and loss. Add a signal or month: <code>/pnl s4 dec</code>
+/bets: open bets and the last 10 settled
+<code>/won 12</code>, <code>/lost 12</code> or <code>/void 12</code>: enter a result
+<code>/delete 12</code>: remove a bet
+<code>/unit 10</code>: set the unit size in pounds
+/export: every bet as a spreadsheet file"""
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines include the bot token
@@ -123,6 +145,27 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await reply_with(update, context, o25_report, *window, True)
 
 
+def tracker_command(action):
+    """A handler that passes the text after the command to a tracker function. Owner only."""
+    async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if str(update.effective_user.id) != OWNER_ID:
+            await update.effective_message.reply_text(
+                f"🔒 Only the owner can use this. Your Telegram ID is {update.effective_user.id}.")
+            return
+        try:
+            result = await asyncio.to_thread(action, " ".join(context.args or []))
+        except tracker.BetError as error:
+            result = f"❌ {error}"
+        except Exception as error:
+            log.exception("Tracker command failed")
+            result = f"❌ That didn't work ({type(error).__name__}). Check /bets before retrying."
+        if isinstance(result, bytes):
+            await update.effective_message.reply_document(result, filename="bets.csv")
+        else:
+            await send(context, update.effective_chat.id, result)
+    return handler
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(HELP, parse_mode="HTML")
 
@@ -155,6 +198,14 @@ def main() -> None:
     app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("btts", cmd_btts))
     app.add_handler(CommandHandler(["help", "start"], cmd_help))
+    # New messages only: editing an old /bet message must not log it a second time.
+    for name, action in {
+        "bet": tracker.add_bet, "pnl": tracker.pnl, "bets": tracker.list_bets,
+        "won": partial(tracker.settle, "won"), "lost": partial(tracker.settle, "lost"),
+        "void": partial(tracker.settle, "void"), "delete": tracker.delete_bet,
+        "unit": tracker.set_unit, "export": tracker.export_csv,
+    }.items():
+        app.add_handler(CommandHandler(name, tracker_command(action), filters.UpdateType.MESSAGE))
     for day, at in SCHEDULE:
         app.job_queue.run_daily(scheduled_scan, time=at, days=(day,))
     log.info("Bot started")
