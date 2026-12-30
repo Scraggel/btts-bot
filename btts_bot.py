@@ -19,6 +19,7 @@ Bet tracker, for the owner only:
 
 Website, for the owner only:
   /publish                    Scan now and put it on the website (scheduled scans go on by themselves)
+  /backfill                   Copy settled bets from before the first saved scan into its P&L
 """
 
 import asyncio
@@ -75,7 +76,8 @@ S4 Home Form: both teams score often and the home side is winning points (on tri
 /export: every bet as a spreadsheet file
 
 <b>Website</b>
-/publish: scan now and put it on the website"""
+/publish: update results, scan now and put it on the website
+/backfill: add your settled bets from before the first saved scan to its P&amp;L, without stakes. <code>/backfill undo</code> removes them"""
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines include the bot token
@@ -172,7 +174,8 @@ def tracker_command(action):
 
 
 def publish(_: str = "") -> str:
-    """Run a scan now and save it for the website."""
+    """Update the website's results, then run a scan now and save it there."""
+    website.update_results()
     window = o25.scan_window()
     standard, extras = o25.scan(*window), o25.scan(*window, True)
     if not standard.fixtures:
@@ -186,7 +189,11 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def scheduled_scan(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Same as /scan. Retries if the download fails or no fixtures are listed yet."""
+    """Update the website's P&L, then the same as /scan, with retries if there is no data yet."""
+    try:
+        await asyncio.to_thread(website.update_results)
+    except Exception:                  # the next scan will try these results again
+        log.exception("Could not update the website results")
     window = o25.scan_window()
     texts = ["❌ The scheduled scan could not get the data. Try /scan later."]
     for attempt in range(1, ATTEMPTS + 1):
@@ -223,7 +230,7 @@ def main() -> None:
         "won": partial(tracker.settle, "won"), "lost": partial(tracker.settle, "lost"),
         "void": partial(tracker.settle, "void"), "delete": tracker.delete_bet,
         "export": tracker.export_csv,
-        "publish": publish,
+        "publish": publish, "backfill": website.backfill,
     }.items():
         app.add_handler(CommandHandler(name, tracker_command(action), filters.UpdateType.MESSAGE))
     for day, at in SCHEDULE:
