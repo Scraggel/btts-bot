@@ -7,7 +7,8 @@ same volume as the bets. The bet tracker is never shown here, except for bets fr
 saved scan that the owner copies over with /backfill. Those are copied without the stake.
 
 P&L is 1 unit on over 2.5 for each pick, at the odds when it was first scanned. A match picked by
-two scans counts once. Picks that had already kicked off or had no price are left out.
+two scans counts once. Picks that had already kicked off or had no price are left out. Every saved
+pick keeps its league. Bets copied with /backfill have none.
 
 Set SITE_PASSWORD to turn the site on. Changing it signs everyone out.
 """
@@ -233,56 +234,144 @@ def units(pick: dict) -> float:
 
 # ── Pages ────────────────────────────────────────────────────────────────────
 
-STYLE = """
-:root{color-scheme:light dark;--bg:#f3f5f2;--card:#fff;--ink:#18211b;--soft:#5b675f;--line:#dbe1dc;
---green:#17663a;--red:#a3312a;--tag:#e3efe6}
-@media(prefers-color-scheme:dark){:root{--bg:#111613;--card:#1a211d;--ink:#e9efea;--soft:#9fada4;
---line:#2c3630;--green:#7ed3a0;--red:#f0938b;--tag:#21372a}}
+# Press Start 2P by the Press Start 2P Project Authors (SIL Open Font License 1.1), cut down to
+# English characters and built in here so that the page loads nothing from other sites.
+FONT = (
+    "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"
+)
+
+STYLE = "@font-face{font-family:Arcade;src:url(data:font/woff2;base64," + FONT + """)}
+:root{color-scheme:dark;--night:#160a2c;--card:#261244;--line:#4d2b78;--ink:#fbeeff;--soft:#c9b2e6;
+--amber:#ffb13d;--pink:#ff6ec7;--cyan:#5ff0e0;--violet:#c3a0ff;--red:#ff8578}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
-main,header{max-width:680px;margin:auto;padding:0 16px}
-header{display:flex;flex-wrap:wrap;gap:4px 20px;align-items:baseline;padding-top:20px}
-header b{font-size:1.1rem;width:100%}
-a{color:var(--green)}
-header a{padding:8px 0}
-h1{font-size:1.6rem;line-height:1.2;margin:28px 0 4px}
-h2{font-size:1.05rem;margin:28px 0 8px}
+body{margin:0;background:var(--night) linear-gradient(#1d0c3a,#160a2c 60%,#3a1040) fixed;
+color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main,nav{max-width:680px;margin:auto;padding:0 16px}
+main{padding-bottom:48px}
+.sunset{position:relative;height:190px;overflow:hidden;background:#160a2c}
+.sunset svg{position:absolute;left:50%;bottom:0;width:2400px;height:190px;margin-left:-1200px}
+.sunset b{position:absolute;left:0;right:0;bottom:15px;text-align:center;
+font:400 1.5rem/1 Arcade,monospace;color:#fff3d6;text-shadow:3px 3px 0 #d1267f}
+nav{display:flex;justify-content:space-between;border-bottom:2px solid var(--line)}
+nav a{padding:13px 4px 11px;margin-bottom:-2px;color:var(--soft);text-decoration:none;font-weight:650;
+border-bottom:3px solid transparent}
+nav a:hover{color:var(--ink)}
+nav a[aria-current]{color:var(--amber);border-color:var(--amber)}
+a{color:var(--cyan)}
+:focus-visible{outline:3px solid var(--cyan);outline-offset:3px}
+h1{font:400 1.08rem/1.6 Arcade,monospace;color:var(--amber);margin:30px 0 10px}
+h2{font:400 .78rem/1.6 Arcade,monospace;color:var(--pink);margin:34px 0 10px}
 p{margin:6px 0}
-.soft,footer{color:var(--soft);font-size:.92rem}
-.card,.row{display:block;background:var(--card);border:1px solid var(--line);border-radius:10px;
+.soft{color:var(--soft);font-size:.92rem}
+.card,.row{display:block;background:var(--card);border:1px solid var(--line);border-radius:6px;
 padding:14px 16px;margin:10px 0}
 .top{display:flex;justify-content:space-between;gap:12px}
 .top strong{font-size:1.08rem;overflow-wrap:anywhere}
-.odds{font-weight:700;font-variant-numeric:tabular-nums;font-size:1.2rem;color:var(--green)}
-.tag{background:var(--tag);color:var(--green);border-radius:5px;padding:1px 7px;font-weight:700;
-font-size:.85rem;margin-right:6px}
-.won{color:var(--green);font-weight:700}
+.odds{font:400 1rem/1.7 Arcade,monospace;color:var(--amber);white-space:nowrap}
+.tag{background:var(--violet);color:#1b0b33;border-radius:3px;padding:1px 7px;font-weight:750;
+font-size:.85rem;margin-right:7px}
+.S1{background:var(--amber)}.S2{background:var(--pink)}.S3{background:var(--cyan)}
+.won{color:var(--cyan);font-weight:700}
 .lost{color:var(--red);font-weight:700}
-.big{font-size:2.3rem;font-weight:750;line-height:1.1;font-variant-numeric:tabular-nums}
+.score{text-align:center;padding:24px 12px 18px;border:2px solid var(--pink)}
+.big{font:400 1.65rem/1.4 Arcade,monospace;color:var(--ink)}
+.big .won,.big .lost{font-weight:400}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 th,td{text-align:right;padding:9px 0 9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
 th:first-child,td:first-child{text-align:left;padding-left:0}
 th{color:var(--soft);font-size:.88rem;font-weight:600}
 .row{color:var(--ink);text-decoration:none}
-footer{border-top:1px solid var(--line);margin:36px 0 28px;padding-top:14px}
-input,button{font:inherit;width:100%;padding:12px;border-radius:8px;border:1px solid var(--line);
+.row:hover{border-color:var(--pink)}
+input,button{font:inherit;width:100%;padding:12px;border-radius:6px;border:1px solid var(--violet);
 margin-top:10px;background:var(--card);color:var(--ink)}
-button{background:#17663a;color:#fff;border:0;font-weight:600;cursor:pointer}
+button{background:var(--amber);color:#2a0d2e;border:0;font-weight:750;cursor:pointer}
+button:hover{background:#ffc66e}
 form{max-width:340px;margin-top:18px}
 """
 
 
-def layout(title: str, body: str, menu: bool = True) -> str:
-    links = ('<a href="/">Latest</a><a href="/scans">Past scans</a><a href="/pnl">P&amp;L</a>'
-             '<a href="/signals">Signals</a>') if menu else ""
+def palm(x: int, height: int, lean: int) -> str:
+    """One palm tree silhouette, standing on the horizon."""
+    top, leaf = 128 - height, height * .5
+    leaves = "".join(
+        f"M0 0Q{dx * leaf * .55:.0f} {(dy - .55) * leaf:.0f} {dx * leaf:.0f} {dy * leaf:.0f}"
+        f"Q{dx * leaf * .5:.0f} {(dy - .22) * leaf:.0f} 0 0Z"
+        for dx, dy in ((-1, .3), (-.9, -.15), (-.55, .7), (-.35, -.5),
+                       (.35, -.5), (.55, .7), (.9, -.15), (1, .3)))
+    return (f'<path d="M{x - 3} 130Q{x} {top + height // 2} {x + lean - 1} {top}h3'
+            f'Q{x + 5} {top + height // 2} {x + 4} 130Z"/>'
+            f'<path transform="translate({x + lean} {top})" d="{leaves}"/>')
+
+
+def sunset() -> str:
+    """The banner: a striped sun setting behind a neon grid, with palms either side."""
+    stripes = "".join(f'<path d="M1100 {y}h200v{size}h-200z"/>'
+                      for y, size in ((72, 2), (83, 3), (94, 4), (105, 5), (117, 6)))
+    across = "".join(f"M0 {y}H2400" for y in (128, 132, 138, 147, 160, 178))
+    down = "".join(f"M{1200 + n * 22} 128L{1200 + n * 110} 190" for n in range(-55, 56))
+    palms = "".join(palm(*tree) for tree in (
+        (1052, 92, 12), (1088, 58, -8), (1346, 98, -14), (1312, 54, 8), (850, 80, 10),
+        (790, 104, -12), (1560, 84, -10), (1625, 108, 12)))
+    return (f'<svg viewBox="0 0 2400 190" aria-hidden="true"><defs>'
+            f'<linearGradient id="sky" x2="0" y2="1"><stop stop-color="#1d0c3a"/>'
+            f'<stop offset=".45" stop-color="#6a1b86"/><stop offset=".8" stop-color="#d42a80"/>'
+            f'<stop offset="1" stop-color="#ff8a3c"/></linearGradient>'
+            f'<linearGradient id="sun" x2="0" y2="1"><stop stop-color="#ffe07a"/>'
+            f'<stop offset=".5" stop-color="#ffa02e"/><stop offset="1" stop-color="#ff3d7f"/>'
+            f'</linearGradient><mask id="cut"><path fill="#fff" d="M0 0h2400v190H0z"/>{stripes}</mask>'
+            f'</defs><path fill="url(#sky)" d="M0 0h2400v128H0z"/>'
+            f'<circle cx="1200" cy="82" r="66" fill="url(#sun)" mask="url(#cut)"/>'
+            f'<path fill="#1f0a3d" d="M0 128h2400v62H0z"/>'
+            f'<path d="{across}{down}" stroke="#ff4fb4" stroke-opacity=".5" fill="none"/>'
+            f'<g fill="#1a0830">{palms}</g></svg>')
+
+
+BANNER = f'<header class="sunset">{sunset()}<b>OVER 2.5</b></header>'
+MENU = {"/": "Latest", "/scans": "Past scans", "/pnl": "P&amp;L", "/signals": "Signals"}
+
+
+def layout(title: str, body: str, here: str = "", menu: bool = True) -> str:
+    links = "".join(f'<a href="{path}"{" aria-current=page" if path == here else ""}>{name}</a>'
+                    for path, name in MENU.items())
     return (f'<!DOCTYPE html><html lang="en-GB"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<meta name="theme-color" content="#1d0c3a">'
             f'<meta name="robots" content="noindex"><title>{escape(title)}</title>'
-            f'<style>{STYLE}</style></head><body><header><b>Over 2.5 scans</b>{links}</header>'
-            f'<main>{body}<footer>18+ only. These are statistical picks, not advice, and they can '
-            f'and do lose. Only bet what you can afford to lose. Free, confidential help: National '
-            f'Gambling Helpline, <a href="tel:08088020133">0808 8020 133</a>.</footer></main>'
-            f'</body></html>')
+            f'<style>{STYLE}</style></head><body>{BANNER}{f"<nav>{links}</nav>" if menu else ""}'
+            f'<main>{body}</main></body></html>')
+
+
+def tag(key: str) -> str:
+    return f'<span class="tag {escape(key)}">{escape(key)}</span>'
 
 
 def long_day(iso: str) -> str:
@@ -300,7 +389,7 @@ def pick_card(pick: dict, scores: dict) -> str:
         result = f'<p class="{state}">{state.title()} · finished {score[0]}-{score[1]}</p>'
     floor = min(s["floor"] for s in pick["signals"])
     odds = f"{pick['o25_odds']:.2f}" if pick["o25_odds"] else "No price"
-    signals = "".join(f'<p><span class="tag">{escape(s["key"])}</span>{escape(s["name"])}'
+    signals = "".join(f'<p>{tag(s["key"])}{escape(s["name"])}'
                       f'<br><span class="soft">{escape(s["detail"])}</span></p>'
                       for s in pick["signals"])
     minimum = f'<p class="soft">Only a pick at {floor:.2f} or longer</p>' if floor else ""
@@ -320,10 +409,10 @@ def pick_list(picks: list[dict], scores: dict) -> str:
     return "".join(parts)
 
 
-def scan_page(found: tuple[str, dict] | None) -> str:
+def scan_page(found: tuple[str, dict] | None, here: str = "/") -> str:
     if found is None:
         return layout("Latest scan", "<h1>No scans yet</h1><p>The first one will appear after the "
-                                     "next Tuesday 14:00 or Friday 18:00 scan.</p>")
+                                     "next Tuesday 14:00 or Friday 18:00 scan.</p>", here)
     (day, scan), scores = found, get_scores()
     body = [f"<h1>{long_day(day)}</h1>"
             f'<p class="soft">Scanned at {scan["time"]}, covering '
@@ -339,10 +428,10 @@ def scan_page(found: tuple[str, dict] | None) -> str:
     used = sorted({s["key"] for p in scan["picks"] + scan["extras"] for s in p["signals"]})
     if used:
         body.append("<h2>What the signals mean</h2>" + "".join(
-            f'<p class="soft"><span class="tag">{escape(key)}</span>'
+            f'<p class="soft">{tag(key)}'
             f'{escape(SIGNAL_NOTES[key][0])}</p>' for key in used if key in SIGNAL_NOTES)
                     + '<p><a href="/signals">More about the signals</a></p>')
-    return layout(f"Scan {long_day(day)}", "".join(body))
+    return layout(f"Scan {long_day(day)}", "".join(body), here)
 
 
 def past_page() -> str:
@@ -351,7 +440,7 @@ def past_page() -> str:
         f'{count(len(scan["picks"]), "pick")}'
         + (f', {count(len(scan["extras"]), "look-back extra")}' if scan["extras"] else "")
         + "</span></a>" for day, scan in list_scans())
-    return layout("Past scans", f"<h1>Past scans</h1>{rows or '<p>No scans yet.</p>'}")
+    return layout("Past scans", f"<h1>Past scans</h1>{rows or '<p>No scans yet.</p>'}", "/scans")
 
 
 def signed(value: float) -> str:
@@ -383,19 +472,11 @@ def pnl_page() -> str:
     done = sorted(earlier + done, key=lambda p: p["date"])      # keeps kick-off order within a day
     updated = f"Results last checked {long_day(row[0][:10])} at {row[0][11:]}." if row else ""
     body = [f'<h1>Profit and loss</h1><p class="soft">1 unit on over 2.5 goals for every pick, at '
-            f'the odds when it was first scanned. At £10 a bet, 1 unit is £10. Updated before each '
-            f'Tuesday and Friday scan. {updated}</p>']
+            f'the odds when it was first scanned. {updated}</p>']
     if done:
         total, won = sum(map(units, done)), sum(p["status"] == "won" for p in done)
-        body.append(f'<div class="card"><div class="big">{signed(total)} units</div>'
+        body.append(f'<div class="card score"><div class="big">{signed(total)} units</div>'
                     f'<p>{won} of {len(done)} won, a return of {total / len(done):+.1%}</p></div>')
-        if len(done) < 50:
-            body.append('<p class="soft">This is a small number of bets, so luck plays a big part. '
-                        'It could look very different after 50 to 100.</p>')
-        if earlier:
-            body.append(f'<p class="soft">Includes {count(len(earlier), "result")} from before this '
-                        f'site started. Those are bets logged by hand at the odds taken, so they may '
-                        f'not cover every pick from that time.</p>')
         by_signal = [(f"{key} {SIGNALS[key][0]}", [p for p in done if key in p["keys"]])
                      for key in SIGNALS]
         body.append("<h2>By signal</h2>" + pnl_table("Signal", [g for g in by_signal if g[1]]))
@@ -405,6 +486,11 @@ def pnl_page() -> str:
         body.append("<h2>By month</h2>" + pnl_table("Month", [
             (date.fromisoformat(f"{m}-01").strftime("%b %Y"),
              [p for p in done if p["date"].startswith(m)]) for m in months]))
+        leagues = {name: [p for p in done if p.get("league", "Not recorded") == name]
+                   for name in [*LEAGUES.values(), "Not recorded"]}
+        if len(leagues["Not recorded"]) < len(done):
+            body.append("<h2>By league</h2>" + pnl_table("League", [
+                group for group in leagues.items() if group[1]]))
     else:
         body.append("<p>No results yet. They will appear after the next scheduled scan once the "
                     "matches have been played.</p>")
@@ -421,12 +507,13 @@ def pnl_page() -> str:
         body.append(f'<p class="soft">{", ".join(notes)}.</p>')
     if done:
         rows = "".join(
-            f'<tr><td>{escape(p["label"])}<br><span class="soft">{day_label(date.fromisoformat(p["date"]))} '
-            f'· {"+".join(sorted(p["keys"]))}</span></td><td>{p["o25_odds"]:.2f}</td>'
+            f'<tr><td>{escape(p["label"])}<br><span class="soft">'
+            f'{day_label(date.fromisoformat(p["date"]))} · {"+".join(sorted(p["keys"]))}'
+            f'{" · " + escape(p["league"]) if p.get("league") else ""}</span></td><td>{p["o25_odds"]:.2f}</td>'
             f'<td>{signed(units(p))}</td></tr>' for p in reversed(done[-50:]))
         body.append(f'<h2>Latest results</h2><table><tr><th scope="col">Match</th>'
                     f'<th scope="col">Odds</th><th scope="col">Units</th></tr>{rows}</table>')
-    return layout("Profit and loss", "".join(body))
+    return layout("Profit and loss", "".join(body), "/pnl")
 
 
 def signals_page() -> str:
@@ -435,7 +522,7 @@ def signals_page() -> str:
         short, detail = SIGNAL_NOTES.get(key, ("", ""))
         leagues = ", ".join(LEAGUES[code] + (f" ({p['floor']:.2f}+)" if p["floor"] else "")
                             for code, p in settings.items())
-        cards += (f'<div class="card"><p><span class="tag">{escape(key)}</span>'
+        cards += (f'<div class="card"><p>{tag(key)}'
                   f'<strong>{escape(name)}</strong></p><p>{escape(short)}</p>'
                   f'<p class="soft">{escape(detail)}</p>'
                   f'<p class="soft"><strong>Leagues:</strong> {escape(leagues)}</p></div>')
@@ -446,7 +533,7 @@ def signals_page() -> str:
                   'shortest over 2.5 odds that still count as a pick there.</p>' + cards
                   + '<div class="card"><p><strong>Look-back extras</strong></p><p class="soft">Picks '
                   'that only qualify when last season\'s games are included, which mostly happens '
-                  'early in a season.</p></div>')
+                  'early in a season.</p></div>', "/signals")
 
 
 def login_page(message: str = "") -> str:
@@ -474,7 +561,7 @@ class Site(BaseHTTPRequestHandler):
             "Content-Type": "text/html; charset=utf-8", "Content-Length": str(len(body)),
             "Cache-Control": "no-store", "X-Robots-Tag": "noindex",
             "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; font-src data:; "
                                        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
             **(headers or {})}.items():
             self.send_header(name, value)
@@ -510,7 +597,7 @@ class Site(BaseHTTPRequestHandler):
                 self.reply(200, signals_page())
             elif ((match := re.fullmatch(r"/scan/([0-9]{4}-[0-9]{2}-[0-9]{2})", path))
                   and (found := get_scan(match[1]))):
-                self.reply(200, scan_page(found))
+                self.reply(200, scan_page(found, "/scans"))
             else:
                 self.reply(404, layout("Not found", "<h1>Page not found</h1>"
                                                     "<p>Try the latest scan or past scans.</p>"))
