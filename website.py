@@ -40,21 +40,23 @@ MAX_WRONG, WRONG_WINDOW = 20, 300    # wrong passwords allowed, across all visit
 VOID_AFTER = 10                      # days without a result before a pick counts as postponed
 CODES = {name: code for code, name in LEAGUES.items()}
 SIGNAL_NOTES = {
-    "S1": ("The home side concedes a lot.",
-           "Looks at the home side's recent home games. It must be conceding enough goals, and enough "
-           "of five other signs must agree, such as both teams' games often going over 2.5."),
-    "S2": ("The away side scores a lot and the home side concedes.",
-           "Looks at the away side's recent away games and the home side's recent home games. The "
-           "away side must be scoring well and its games often going over 2.5, while the home side "
-           "is conceding."),
-    "S3": ("Both teams' games usually see both score.",
-           "Multiplies how often both teams scored in the home side's recent home games by the same "
-           "rate for the away side's away games. The home side can't be too strong a favourite."),
-    "S4": ("Both teams' games see both score, and the home side is winning points.",
-           "Looks at the last 6 home games for the home side and the last 6 away games for the away "
-           "side. Both teams must have scored in 4 or 5 of them, depending on the league, and the "
-           "home side needs at least 10 to 12 points from a possible 18. This one is new and on "
-           "trial."),
+    "S1": ("The home team let in a lot of goals at home.",
+           "Looks for home teams who have been conceding regularly in their recent home games. Other "
+           "signs must back this up, such as their home games and the away team's away games often "
+           "finishing with 3 or more goals."),
+    "S2": ("The away team score plenty and the home team concede plenty.",
+           "Looks for away teams who have been scoring well in their recent away games, with most of "
+           "those games going over 2.5. They must be facing a home team who have been conceding "
+           "regularly at home."),
+    "S3": ("Both teams to score (BTTS) has been landing often for these two.",
+           "Looks at how often both teams have scored in the home team's recent home games and the "
+           "away team's recent away games. As an extra check, the home team can't be strong "
+           "favourites."),
+    "S4": ("Goals at both ends, and a home team in good form.",
+           "Looks at how often both teams have scored in the home team's last 6 home games and the "
+           "away team's last 6 away games. As an extra check, the home team must have at least 12 "
+           "points from those 6 games (10 in the Championship). This is a new signal, so treat it "
+           "with caution."),
 }
 
 
@@ -276,56 +278,65 @@ FONT = (
 )
 
 STYLE = "@font-face{font-family:Arcade;src:url(data:font/woff2;base64," + FONT + """)}
-:root{color-scheme:dark;--back:#2a2337;--panel:#393049;--light:#5d5077;--dark:#1b1625;--ink:#eee8f5;
---soft:#bdb1cf;--lilac:#c5b3ea;--rose:#dfabc4;--sage:#a6d0ba;--butter:#dfcb9e;--red:#eba59e}
+:root{color-scheme:dark;--back:#130d2e;--screen:#1e1748;--panel:#2b2262;--light:#5a4bb0;
+--dark:#110b29;--ink:#f1eeff;--soft:#bdb5e6;--violet:#b9a2ff;--pink:#f272c8;--teal:#5cd6d8;
+--amber:#f7bd6a;--red:#ff9089}
 *{box-sizing:border-box}
-body{margin:0;background:var(--back);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
-header,nav,main{max-width:680px;margin:auto;padding:0 16px}
-header{padding-top:28px;padding-bottom:20px;font:400 1.4rem/1.2 Arcade,monospace;color:var(--lilac);
-text-shadow:3px 3px 0 var(--dark)}
-main{padding-bottom:48px}
+body{margin:0;min-height:100vh;display:flex;flex-direction:column;color:var(--ink);
+font:16px/1.5 system-ui,sans-serif;background:var(--back)}
+.cabinet{flex:1;width:100%;max-width:730px;margin:auto;background:var(--screen);
+border:solid var(--pink);border-width:0 5px;box-shadow:inset 5px 0 #7a2f8f,inset -5px 0 #7a2f8f}
+header{padding:16px 16px 20px;text-align:center;background:#322a86;border-bottom:5px solid var(--pink);
+font:400 1.5rem/1.2 Arcade,monospace;color:#d9f6ff;text-shadow:3px 3px 0 #1a1350}
+.lights{display:flex;justify-content:center;gap:7px;margin-bottom:16px}
+.lights i{width:34px;height:7px;background:var(--hue)}
+nav{display:flex;gap:6px;padding:12px 18px;background:var(--dark)}
+main{padding:0 22px 48px}
+.floor{height:84px;overflow:hidden;perspective:90px;background:#0d2a4d}
+.floor:before{content:"";display:block;height:190px;margin:0 -60%;transform-origin:top;
+transform:rotateX(38deg);background:conic-gradient(#1d6d8c 25%,#1b2f63 0 50%,#1d6d8c 0 75%,#1b2f63 0)
+50% 0/88px 60px}
 .card,.row,.box,nav a,button{background:var(--panel);border:2px solid;
 border-color:var(--light) var(--dark) var(--dark) var(--light)}
-nav{display:flex;gap:5px}
-nav a{flex:1 1 auto;padding:10px 4px;color:var(--soft);text-align:center;text-decoration:none;
-font-weight:600;font-size:.95rem}
+nav a{flex:1 1 auto;padding:10px 3px;color:var(--soft);text-align:center;text-decoration:none;
+font-weight:600;font-size:.93rem;border-color:var(--light) #0a0619 #0a0619 var(--light)}
 nav a:hover{color:var(--ink)}
-nav a[aria-current]{background:var(--lilac);color:#2a2040;
-border-color:var(--dark) var(--light) var(--light) var(--dark)}
-a{color:var(--lilac)}
-:focus-visible{outline:3px solid var(--butter);outline-offset:2px}
+nav a[aria-current]{background:var(--teal);color:#0e2440;border-color:#a5eeee #247c8c #247c8c #a5eeee}
+a{color:var(--teal)}
+:focus-visible{outline:3px solid var(--amber);outline-offset:2px}
+.note{border-left:4px solid var(--pink);padding-left:12px;margin:14px 0;color:var(--soft)}
 h1{font:400 1.05rem/1.6 Arcade,monospace;color:var(--ink);margin:30px 0 10px}
-h2{font:400 .76rem/1.6 Arcade,monospace;color:var(--rose);margin:34px 0 10px}
+h2{font:400 .76rem/1.6 Arcade,monospace;color:var(--pink);margin:34px 0 10px}
 p{margin:6px 0}
 .soft{color:var(--soft);font-size:.92rem}
 .card,.row{display:block;padding:14px 16px;margin:10px 0}
 .top{display:flex;justify-content:space-between;gap:12px}
 .top strong{font-size:1.08rem;overflow-wrap:anywhere}
-.odds{font:400 .95rem/1.75 Arcade,monospace;color:var(--butter);white-space:nowrap}
+.odds{font:400 .95rem/1.75 Arcade,monospace;color:var(--amber);white-space:nowrap}
 .tag{background:var(--hue);color:#241c33;padding:1px 7px;font-weight:700;font-size:.85rem;
 margin-right:7px}
-.tag,.box{--hue:var(--lilac)}
-.S1{--hue:var(--butter)}.S2{--hue:var(--rose)}.S3{--hue:var(--sage)}
-.won{color:var(--sage);font-weight:700}
+.tag,.box,.lights{--hue:var(--violet)}
+.S1{--hue:var(--amber)}.S2{--hue:var(--pink)}.S3{--hue:var(--teal)}.S4{--hue:var(--violet)}
+.won{color:var(--teal);font-weight:700}
 .lost{color:var(--red);font-weight:700}
 .score{text-align:center;padding:24px 12px 18px}
 .big{font:400 1.55rem/1.4 Arcade,monospace;color:var(--ink)}
 .big .won,.big .lost{font-weight:400}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-th,td{text-align:right;padding:9px 0 9px 10px;border-bottom:1px solid #4b4060;vertical-align:top}
+th,td{text-align:right;padding:9px 0 9px 10px;border-bottom:1px solid #41367f;vertical-align:top}
 th:first-child,td:first-child{text-align:left;padding-left:0}
 th{color:var(--soft);font-size:.88rem;font-weight:600}
 .row{color:var(--ink);text-decoration:none}
-.row:hover{background:#443a57}
+.row:hover{background:#372d78}
 input,button{font:inherit;width:100%;padding:12px;margin-top:10px;color:var(--ink)}
 input{background:var(--dark);border:2px solid;border-radius:0;
 border-color:var(--dark) var(--light) var(--light) var(--dark)}
-button{background:var(--lilac);color:#2a2040;font-weight:700;cursor:pointer}
-button:hover{background:#d5c7f2}
+button{background:var(--teal);color:#0e2440;font-weight:700;cursor:pointer}
+button:hover{background:#84e4e5}
 .boxes{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px;margin:18px 0}
 .box{display:grid;position:relative;cursor:pointer}
 .box input{position:absolute;width:1px;height:1px;margin:0;padding:0;opacity:0}
-.box:has(:focus-visible){outline:3px solid var(--butter);outline-offset:2px}
+.box:has(:focus-visible){outline:3px solid var(--amber);outline-offset:2px}
 .face,.detail{grid-area:1/1;display:flex;flex-direction:column;justify-content:center;gap:8px;
 padding:18px;transition:opacity .15s}
 .face{text-align:center;align-items:center}
@@ -338,7 +349,8 @@ padding:18px;transition:opacity .15s}
 form{max-width:340px;margin-top:18px}
 """
 
-BANNER = '<header>OVER 2.5</header>'
+BANNER = ('<header><div class="lights">'
+          + "".join(f'<i class="{key}"></i>' for key in SIGNALS) + '</div>OVER 2.5</header>')
 MENU = {"/": "Latest", "/scans": "Past scans", "/pnl": "P&amp;L", "/signals": "Signals"}
 
 
@@ -347,10 +359,11 @@ def layout(title: str, body: str, here: str = "", menu: bool = True) -> str:
                     for path, name in MENU.items())
     return (f'<!DOCTYPE html><html lang="en-GB"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<meta name="theme-color" content="#2a2337">'
+            f'<meta name="theme-color" content="#322a86">'
             f'<meta name="robots" content="noindex"><title>{escape(title)}</title>'
-            f'<style>{STYLE}</style></head><body>{BANNER}{f"<nav>{links}</nav>" if menu else ""}'
-            f'<main>{body}</main></body></html>')
+            f'<style>{STYLE}</style></head><body><div class="cabinet">{BANNER}'
+            f'{f"<nav>{links}</nav>" if menu else ""}<main>{body}</main></div>'
+            f'<div class="floor"></div></body></html>')
 
 
 def tag(key: str) -> str:
@@ -403,6 +416,11 @@ def scan_page(found: tuple[str, dict] | None, here: str = "/") -> str:
             f'{count(len(scan["picks"]), "pick")} from {count(scan["fixtures"], "fixture")}. '
             f'All are for over 2.5 goals, at the best odds when scanned.</p>']
     body += [f'<p>⚠️ {escape(warning)}</p>' for warning in scan["warnings"]]
+    if scan["picks"] or scan["extras"]:
+        body.append('<p class="note">Each game here has been flagged by at least one signal, so it is '
+                    'worth reviewing before you decide. We have had better results by staking more on '
+                    'the games we are most confident in, rather than the same on every game. The P&amp;L '
+                    'page uses 1 unit on every game.</p>')
     body.append(pick_list(scan["picks"], scores) or "<p>No qualifying matches in this scan.</p>")
     if scan["extras"]:
         body.append("<h1>Look-back extras</h1><p class=\"soft\">These only qualify when last "
@@ -513,13 +531,14 @@ def signals_page() -> str:
                   f'<span class="detail"><span>{escape(detail)}</span><span class="soft">'
                   f'<strong>Leagues:</strong> {escape(leagues)}</span></span></label>')
     return layout("Signals", '<h1>What the signals mean</h1><p>Every fixture is checked against '
-                  'four signals. Each one looks for matches likely to have 3 or more goals, which '
-                  'is what over 2.5 means. Hover over a box for the detail, or tap it on a phone.</p>'
+                  'four signals. Hover over a box for the detail, or tap it on a phone.</p>'
+                  '<p class="note">The signals were built by testing ideas against several seasons of '
+                  'past results. Overall they made a profit in that testing, but that is no guarantee '
+                  'they will in future.</p>'
                   f'<div class="boxes">{cards}</div>'
-                  '<p class="soft">BTTS means both teams to score. A number after a league is the '
-                  'shortest over 2.5 odds that still count as a pick there.</p>'
-                  '<p class="soft">Look-back extras are picks that only qualify when last season\'s '
-                  'games are included, which mostly happens early in a season.</p>', "/signals")
+                  '<p class="soft">The number after each league is the shortest over 2.5 odds that '
+                  'still count as a pick there. Leagues without a number have no minimum.</p>',
+                  "/signals")
 
 
 def login_page(message: str = "") -> str:
