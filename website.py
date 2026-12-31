@@ -72,7 +72,7 @@ def connect():
 
 
 def save_scan(start: date, end: date, standard, extras) -> None:
-    """Keep one scan per day. A later one replaces it, but P&L keeps each pick's first price."""
+    """Keep one scan per day. A later one updates it, but never loses a pick or its first price."""
     now = datetime.now(LONDON)
     earlier = get_scan(now.date().isoformat())
     first = {}
@@ -85,9 +85,15 @@ def save_scan(start: date, end: date, standard, extras) -> None:
         picks = [{**pick, "date": pick["date"].isoformat()} for pick in picks]
         return [{**pick, **first.get(match_key(pick), {})} for pick in picks]
 
+    groups = {"picks": plain(standard.picks), "extras": plain(extras.picks)}
+    if earlier:                        # for example, a lunchtime match that has left the feed
+        listed = {match_key(pick) for picks in groups.values() for pick in picks}
+        for name, picks in groups.items():
+            picks += [{**pick, **first[match_key(pick)]} for pick in earlier[1][name]
+                      if match_key(pick) not in listed]
+            picks.sort(key=lambda p: (p["date"], p["kickoff"].zfill(5), p["home"]))
     data = {"time": now.strftime("%H:%M"), "start": start.isoformat(), "end": end.isoformat(),
-            "fixtures": standard.fixtures, "picks": plain(standard.picks),
-            "extras": plain(extras.picks),
+            "fixtures": max(standard.fixtures, earlier[1]["fixtures"] if earlier else 0), **groups,
             "warnings": list(dict.fromkeys(standard.warnings + extras.warnings))}
     with connect() as db, db:
         db.execute("INSERT OR REPLACE INTO scans VALUES (?, ?)",
@@ -270,61 +276,60 @@ FONT = (
 )
 
 STYLE = "@font-face{font-family:Arcade;src:url(data:font/woff2;base64," + FONT + """)}
-:root{color-scheme:dark;--night:#160a2c;--card:#261244;--line:#4d2b78;--ink:#fbeeff;--soft:#c9b2e6;
---amber:#ffb13d;--pink:#ff6ec7;--cyan:#5ff0e0;--violet:#c3a0ff;--red:#ff8578}
+:root{color-scheme:dark;--back:#2a2337;--panel:#393049;--light:#5d5077;--dark:#1b1625;--ink:#eee8f5;
+--soft:#bdb1cf;--lilac:#c5b3ea;--rose:#dfabc4;--sage:#a6d0ba;--butter:#dfcb9e;--red:#eba59e}
 *{box-sizing:border-box}
-body{margin:0;background:var(--night) linear-gradient(#1d0c3a,#160a2c 60%,#3a1040) fixed;
-color:var(--ink);font:16px/1.5 system-ui,sans-serif}
-main,nav{max-width:680px;margin:auto;padding:0 16px}
+body{margin:0;background:var(--back);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+header,nav,main{max-width:680px;margin:auto;padding:0 16px}
+header{padding-top:28px;padding-bottom:20px;font:400 1.4rem/1.2 Arcade,monospace;color:var(--lilac);
+text-shadow:3px 3px 0 var(--dark)}
 main{padding-bottom:48px}
-.sunset{position:relative;height:190px;overflow:hidden;background:#160a2c}
-.sunset svg{position:absolute;left:50%;bottom:0;width:2400px;height:190px;margin-left:-1200px}
-.sunset b{position:absolute;left:0;right:0;bottom:15px;text-align:center;
-font:400 1.5rem/1 Arcade,monospace;color:#fff3d6;text-shadow:3px 3px 0 #d1267f}
-nav{display:flex;justify-content:space-between;border-bottom:2px solid var(--line)}
-nav a{padding:13px 4px 11px;margin-bottom:-2px;color:var(--soft);text-decoration:none;font-weight:650;
-border-bottom:3px solid transparent}
+.card,.row,.box,nav a,button{background:var(--panel);border:2px solid;
+border-color:var(--light) var(--dark) var(--dark) var(--light)}
+nav{display:flex;gap:5px}
+nav a{flex:1 1 auto;padding:10px 4px;color:var(--soft);text-align:center;text-decoration:none;
+font-weight:600;font-size:.95rem}
 nav a:hover{color:var(--ink)}
-nav a[aria-current]{color:var(--amber);border-color:var(--amber)}
-a{color:var(--cyan)}
-:focus-visible{outline:3px solid var(--cyan);outline-offset:3px}
-h1{font:400 1.08rem/1.6 Arcade,monospace;color:var(--amber);margin:30px 0 10px}
-h2{font:400 .78rem/1.6 Arcade,monospace;color:var(--pink);margin:34px 0 10px}
+nav a[aria-current]{background:var(--lilac);color:#2a2040;
+border-color:var(--dark) var(--light) var(--light) var(--dark)}
+a{color:var(--lilac)}
+:focus-visible{outline:3px solid var(--butter);outline-offset:2px}
+h1{font:400 1.05rem/1.6 Arcade,monospace;color:var(--ink);margin:30px 0 10px}
+h2{font:400 .76rem/1.6 Arcade,monospace;color:var(--rose);margin:34px 0 10px}
 p{margin:6px 0}
 .soft{color:var(--soft);font-size:.92rem}
-.card,.row{display:block;background:var(--card);border:1px solid var(--line);border-radius:6px;
-padding:14px 16px;margin:10px 0}
+.card,.row{display:block;padding:14px 16px;margin:10px 0}
 .top{display:flex;justify-content:space-between;gap:12px}
 .top strong{font-size:1.08rem;overflow-wrap:anywhere}
-.odds{font:400 1rem/1.7 Arcade,monospace;color:var(--amber);white-space:nowrap}
-.tag{background:var(--violet);color:#1b0b33;border-radius:3px;padding:1px 7px;font-weight:750;
-font-size:.85rem;margin-right:7px}
-.S1{background:var(--amber)}.S2{background:var(--pink)}.S3{background:var(--cyan)}
-.won{color:var(--cyan);font-weight:700}
+.odds{font:400 .95rem/1.75 Arcade,monospace;color:var(--butter);white-space:nowrap}
+.tag{background:var(--hue);color:#241c33;padding:1px 7px;font-weight:700;font-size:.85rem;
+margin-right:7px}
+.tag,.box{--hue:var(--lilac)}
+.S1{--hue:var(--butter)}.S2{--hue:var(--rose)}.S3{--hue:var(--sage)}
+.won{color:var(--sage);font-weight:700}
 .lost{color:var(--red);font-weight:700}
-.score{text-align:center;padding:24px 12px 18px;border:2px solid var(--pink)}
-.big{font:400 1.65rem/1.4 Arcade,monospace;color:var(--ink)}
+.score{text-align:center;padding:24px 12px 18px}
+.big{font:400 1.55rem/1.4 Arcade,monospace;color:var(--ink)}
 .big .won,.big .lost{font-weight:400}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-th,td{text-align:right;padding:9px 0 9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th,td{text-align:right;padding:9px 0 9px 10px;border-bottom:1px solid #4b4060;vertical-align:top}
 th:first-child,td:first-child{text-align:left;padding-left:0}
 th{color:var(--soft);font-size:.88rem;font-weight:600}
 .row{color:var(--ink);text-decoration:none}
-.row:hover{border-color:var(--pink)}
-input,button{font:inherit;width:100%;padding:12px;border-radius:6px;border:1px solid var(--violet);
-margin-top:10px;background:var(--card);color:var(--ink)}
-button{background:var(--amber);color:#2a0d2e;border:0;font-weight:750;cursor:pointer}
-button:hover{background:#ffc66e}
-.boxes{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px;margin:18px 0}
-.box{display:grid;position:relative;background:var(--card);border:2px solid var(--hue);
-border-radius:6px;cursor:pointer;--hue:var(--violet)}
-.box.S1{--hue:var(--amber)}.box.S2{--hue:var(--pink)}.box.S3{--hue:var(--cyan)}
+.row:hover{background:#443a57}
+input,button{font:inherit;width:100%;padding:12px;margin-top:10px;color:var(--ink)}
+input{background:var(--dark);border:2px solid;border-radius:0;
+border-color:var(--dark) var(--light) var(--light) var(--dark)}
+button{background:var(--lilac);color:#2a2040;font-weight:700;cursor:pointer}
+button:hover{background:#d5c7f2}
+.boxes{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px;margin:18px 0}
+.box{display:grid;position:relative;cursor:pointer}
 .box input{position:absolute;width:1px;height:1px;margin:0;padding:0;opacity:0}
-.box:has(:focus-visible){outline:3px solid var(--ink);outline-offset:3px}
+.box:has(:focus-visible){outline:3px solid var(--butter);outline-offset:2px}
 .face,.detail{grid-area:1/1;display:flex;flex-direction:column;justify-content:center;gap:8px;
 padding:18px;transition:opacity .15s}
 .face{text-align:center;align-items:center}
-.face b{font:400 2.6rem/1.3 Arcade,monospace;color:var(--hue)}
+.face b{font:400 2.4rem/1.3 Arcade,monospace;color:var(--hue)}
 .detail{opacity:0;font-size:.94rem}
 .box :focus-visible~.face{opacity:0}
 .box :focus-visible~.detail{opacity:1}
@@ -333,44 +338,7 @@ padding:18px;transition:opacity .15s}
 form{max-width:340px;margin-top:18px}
 """
 
-
-def palm(x: int, height: int, lean: int) -> str:
-    """One palm tree silhouette, standing on the horizon."""
-    top, leaf = 128 - height, height * .5
-    leaves = "".join(
-        f"M0 0Q{dx * leaf * .55:.0f} {(dy - .55) * leaf:.0f} {dx * leaf:.0f} {dy * leaf:.0f}"
-        f"Q{dx * leaf * .5:.0f} {(dy - .22) * leaf:.0f} 0 0Z"
-        for dx, dy in ((-1, .3), (-.9, -.15), (-.55, .7), (-.35, -.5),
-                       (.35, -.5), (.55, .7), (.9, -.15), (1, .3)))
-    return (f'<path d="M{x - 3} 130Q{x} {top + height // 2} {x + lean - 1} {top}h3'
-            f'Q{x + 5} {top + height // 2} {x + 4} 130Z"/>'
-            f'<path transform="translate({x + lean} {top})" d="{leaves}"/>')
-
-
-def sunset() -> str:
-    """The banner: a striped sun setting behind a neon grid, with palms either side."""
-    stripes = "".join(f'<path d="M1100 {y}h200v{size}h-200z"/>'
-                      for y, size in ((72, 2), (83, 3), (94, 4), (105, 5), (117, 6)))
-    across = "".join(f"M0 {y}H2400" for y in (128, 132, 138, 147, 160, 178))
-    down = "".join(f"M{1200 + n * 22} 128L{1200 + n * 110} 190" for n in range(-55, 56))
-    palms = "".join(palm(*tree) for tree in (
-        (1052, 92, 12), (1088, 58, -8), (1346, 98, -14), (1312, 54, 8), (850, 80, 10),
-        (790, 104, -12), (1560, 84, -10), (1625, 108, 12)))
-    return (f'<svg viewBox="0 0 2400 190" aria-hidden="true"><defs>'
-            f'<linearGradient id="sky" x2="0" y2="1"><stop stop-color="#1d0c3a"/>'
-            f'<stop offset=".45" stop-color="#6a1b86"/><stop offset=".8" stop-color="#d42a80"/>'
-            f'<stop offset="1" stop-color="#ff8a3c"/></linearGradient>'
-            f'<linearGradient id="sun" x2="0" y2="1"><stop stop-color="#ffe07a"/>'
-            f'<stop offset=".5" stop-color="#ffa02e"/><stop offset="1" stop-color="#ff3d7f"/>'
-            f'</linearGradient><mask id="cut"><path fill="#fff" d="M0 0h2400v190H0z"/>{stripes}</mask>'
-            f'</defs><path fill="url(#sky)" d="M0 0h2400v128H0z"/>'
-            f'<circle cx="1200" cy="82" r="66" fill="url(#sun)" mask="url(#cut)"/>'
-            f'<path fill="#1f0a3d" d="M0 128h2400v62H0z"/>'
-            f'<path d="{across}{down}" stroke="#ff4fb4" stroke-opacity=".5" fill="none"/>'
-            f'<g fill="#1a0830">{palms}</g></svg>')
-
-
-BANNER = f'<header class="sunset">{sunset()}<b>OVER 2.5</b></header>'
+BANNER = '<header>OVER 2.5</header>'
 MENU = {"/": "Latest", "/scans": "Past scans", "/pnl": "P&amp;L", "/signals": "Signals"}
 
 
@@ -379,7 +347,7 @@ def layout(title: str, body: str, here: str = "", menu: bool = True) -> str:
                     for path, name in MENU.items())
     return (f'<!DOCTYPE html><html lang="en-GB"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<meta name="theme-color" content="#1d0c3a">'
+            f'<meta name="theme-color" content="#2a2337">'
             f'<meta name="robots" content="noindex"><title>{escape(title)}</title>'
             f'<style>{STYLE}</style></head><body>{BANNER}{f"<nav>{links}</nav>" if menu else ""}'
             f'<main>{body}</main></body></html>')
@@ -426,8 +394,7 @@ def pick_list(picks: list[dict], scores: dict) -> str:
 
 def scan_page(found: tuple[str, dict] | None, here: str = "/") -> str:
     if found is None:
-        return layout("Latest scan", "<h1>No scans yet</h1><p>The first one will appear after the "
-                                     "next Tuesday 14:00 or Friday 18:00 scan.</p>", here)
+        return layout("Latest scan", "<h1>No scans yet</h1>", here)
     (day, scan), scores = found, get_scores()
     body = [f"<h1>{long_day(day)}</h1>"
             f'<p class="soft">Scanned at {scan["time"]}, covering '

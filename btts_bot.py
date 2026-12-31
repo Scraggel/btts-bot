@@ -18,7 +18,8 @@ Bet tracker, for the owner only:
   /export                     Every bet as a spreadsheet file
 
 Website, for the owner only:
-  /publish                    Scan now and put it on the website (scheduled scans go on by themselves)
+  /publish                    Same as /scan, and also puts it on the website. For days with early
+                              kick-offs. Scheduled scans go on by themselves
   /backfill                   Copy settled bets from before the first saved scan into its P&L
 """
 
@@ -76,7 +77,7 @@ S4 Home Form: both teams score often and the home side is winning points (on tri
 /export: every bet as a spreadsheet file
 
 <b>Website</b>
-/publish: update results, scan now and put it on the website
+/publish: same as /scan, and also puts it on the website. Use it before early kick-offs
 /backfill: add your settled bets from before the first saved scan to its P&amp;L, without stakes. <code>/backfill undo</code> removes them"""
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
@@ -174,14 +175,15 @@ def tracker_command(action):
 
 
 def publish(_: str = "") -> str:
-    """Update the website's results, then run a scan now and save it there."""
+    """Update the website's results, scan now, save it there and return both reports."""
     website.update_results()
     window = o25.scan_window()
     standard, extras = o25.scan(*window), o25.scan(*window, True)
     if not standard.fixtures:
         return "No fixtures are listed yet, so nothing was published."
     website.save_scan(*window, standard, extras)
-    return f"🌐 Published: {len(standard.picks)} picks and {len(extras.picks)} look-back extras."
+    return "\n\n".join([o25.format_scan(standard, *window), o25.format_scan(extras, *window, True),
+                        "🌐 This scan is now on the website."])
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
