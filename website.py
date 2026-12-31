@@ -1,8 +1,9 @@
 """
-Website: a password-protected, read-only site with the latest scan, past scans, P&L and signals.
+Website: a password-protected, read-only site with scans, the BTTS top 10, P&L and signals.
 
-The bot saves each scheduled scan and looks up earlier results just before it. A visit only reads
-what is saved, so it never triggers a scan or a download. Scans and scores live in scans.db on the
+The bot saves each scheduled scan and looks up earlier results just before it. Visits only read what
+is saved, except on the BTTS tab: its buttons run the same list as /btts, and the answer is kept in
+memory for an hour so that repeat visits don't download again. Scans and scores live in scans.db on the
 same volume as the bets. The bet tracker is never shown here, except for bets from before the first
 saved scan that the owner copies over with /backfill. Those are copied without the stake.
 
@@ -30,14 +31,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 
+import btts_analysis as btts
 from bet_tracker import database, db_path
-from o25_analysis import LEAGUES, LONDON, SIGNALS, day_label, load_results, today
+from o25_analysis import LEAGUES, LONDON, SIGNALS, day_label, has_started, load_results, today
 
 log = logging.getLogger("website")
 
 SIGNED_IN_DAYS = 90
 MAX_WRONG, WRONG_WINDOW = 20, 300    # wrong passwords allowed, across all visitors, per 300 seconds
 VOID_AFTER = 10                      # days without a result before a pick counts as postponed
+BTTS_KEEP, BTTS_RETRY = 3600, 300    # seconds to reuse a BTTS list: complete, or with gaps
 CODES = {name: code for code, name in LEAGUES.items()}
 SIGNAL_NOTES = {
     "S1": ("The home team let in a lot of goals at home.",
@@ -329,6 +332,11 @@ input{background:var(--dark);border:2px solid;border-radius:0;
 border-color:var(--dark) var(--light) var(--light) var(--dark)}
 button{background:var(--teal);color:#0e2440;font-weight:700;cursor:pointer}
 button:hover{background:#84e4e5}
+.choices{display:flex;gap:10px;margin:18px 0}
+.choices a{flex:1;padding:12px;text-align:center;text-decoration:none;font-weight:700;color:var(--ink);
+background:var(--panel);border:2px solid;border-color:var(--light) var(--dark) var(--dark) var(--light)}
+.choices a:hover{background:#372d78}
+.choices a[aria-current]{background:var(--teal);color:#0e2440;border-color:#a5eeee #247c8c #247c8c #a5eeee}
 .boxes{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px;margin:18px 0}
 .box{display:grid;position:relative;cursor:pointer}
 .box input{position:absolute;width:1px;height:1px;margin:0;padding:0;opacity:0}
@@ -347,7 +355,7 @@ form{max-width:340px;margin-top:18px}
 
 BANNER = ('<header><div class="lights">'
           + "".join(f'<i class="{key}"></i>' for key in SIGNALS) + '</div>OVER 2.5</header>')
-MENU = {"/": "Latest", "/scans": "Past scans", "/pnl": "P&amp;L", "/signals": "Signals"}
+MENU = {"/": "Latest", "/scans": "Past scans", "/btts": "BTTS", "/pnl": "P&amp;L", "/signals": "Signals"}
 
 
 def layout(title: str, body: str, here: str = "", menu: bool = True) -> str:
@@ -436,6 +444,67 @@ def past_page() -> str:
         + (f', {count(len(scan["extras"]), "look-back extra")}' if scan["extras"] else "")
         + "</span></a>" for day, scan in list_scans())
     return layout("Past scans", f"<h1>Past scans</h1>{rows or '<p>No scans yet.</p>'}", "/scans")
+
+
+btts_lists, btts_lock = {}, Lock()
+
+
+def btts_list(start: date, end: date) -> tuple[btts.Scan, str]:
+    """The ranking and the time it was made. One download at a time, reused while it is fresh."""
+    with btts_lock:
+        for key in [k for k, kept in btts_lists.items() if kept[0] < time.time()]:
+            del btts_lists[key]
+        if (start, end) not in btts_lists:
+            result = btts.scan(start, end)
+            gaps = not result.fixtures or any("unavailable" in w for w in result.warnings)
+            btts_lists[start, end] = (time.time() + (BTTS_RETRY if gaps else BTTS_KEEP), result,
+                                      datetime.now(LONDON).strftime("%H:%M"))
+        return btts_lists[start, end][1:]
+
+
+def btts_card(rank: int, pick: dict) -> str:
+    odds = f"{pick['home_odds']:.2f}" if pick["home_odds"] else "not available"
+    started = " · kicked off" if has_started(pick) else ""
+    gold = '<p><strong>🥇 High conviction</strong></p>' if pick["gold"] else ""
+    return (f'<div class="card"><div class="top"><strong>{rank}. {escape(pick["home"])} v '
+            f'{escape(pick["away"])}</strong><span class="odds">{pick["confidence"]:.0f}%</span></div>'
+            f'<p class="soft">{day_label(pick["date"])}, {escape(pick["kickoff"])} · '
+            f'{escape(pick["league"])}{started}</p>{gold}'
+            f'<p>Both teams scored in {pick["home_n"]} of the home team\'s last {btts.LOOKBACK} home '
+            f'games and {pick["away_n"]} of the away team\'s last {btts.LOOKBACK} away games</p>'
+            f'<p class="soft">Home win odds {odds}</p></div>')
+
+
+def btts_page(choice: str = "") -> str:
+    links = "".join(f'<a href="/btts/{key}"{" aria-current=page" if key == choice else ""}>{name}</a>'
+                    for key, name in (("today", "Today"), ("week", "Today to Sunday")))
+    body = [f'<h1>BTTS top {btts.SHOW}</h1><p class="note">This just shows the latest English fixtures, '
+            f'ranked by confidence that both teams will score (BTTS). These are not over 2.5 signals and '
+            f'do not count in the P&amp;L.</p><div class="choices">{links}</div>']
+    if not choice:
+        body.append('<p class="soft">Choose which games to rank. It can take a few seconds.</p>')
+        return layout("BTTS", "".join(body), "/btts")
+    start, end = btts.week_window() if choice == "week" else (today(), today())
+    try:
+        result, made = btts_list(start, end)
+    except Exception:
+        log.exception("BTTS list failed")
+        body.append("<p>The fixtures could not be downloaded. Please try again in a few minutes.</p>")
+        return layout("BTTS", "".join(body), "/btts")
+    window = day_label(start) if start == end else f"{day_label(start)} to {day_label(end)}"
+    body.append(f'<h2>{window}</h2><p class="soft">{len(result.picks)} ranked from '
+                f'{count(result.fixtures, "fixture")}. Checked at {made}.</p>')
+    body += [f'<p>⚠️ {escape(warning)}</p>' for warning in result.warnings]
+    if not result.fixtures:
+        body.append("<p>No English fixtures are listed for these dates yet.</p>")
+    body += [btts_card(rank, pick) for rank, pick in enumerate(result.picks[:btts.SHOW], 1)]
+    if result.picks:
+        body.append(f'<p class="soft">Confidence multiplies the two records together, so use it to '
+                    f'compare games. It is not the chance of both teams scoring. 🥇 means at least '
+                    f'{btts.HIGH_HOME} of {btts.LOOKBACK} for the home team and {btts.HIGH_AWAY} of '
+                    f'{btts.LOOKBACK} for the away team, with the home team not strong favourites '
+                    f'(League Two has no odds check).</p>')
+    return layout("BTTS", "".join(body), "/btts")
 
 
 def signed(value: float) -> str:
@@ -592,6 +661,8 @@ class Site(BaseHTTPRequestHandler):
                 self.reply(200, scan_page(get_scan()))
             elif path == "/scans":
                 self.reply(200, past_page())
+            elif path in ("/btts", "/btts/today", "/btts/week"):
+                self.reply(200, btts_page(path[6:]))
             elif path == "/pnl":
                 self.reply(200, pnl_page())
             elif path == "/signals":
