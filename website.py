@@ -292,10 +292,6 @@ font:400 1.5rem/1.2 Arcade,monospace;color:#d9f6ff;text-shadow:3px 3px 0 #1a1350
 .lights i{width:34px;height:7px;background:var(--hue)}
 nav{display:flex;gap:6px;padding:12px 18px;background:var(--dark)}
 main{padding:0 22px 48px}
-.floor{height:84px;overflow:hidden;perspective:90px;background:#0d2a4d}
-.floor:before{content:"";display:block;height:190px;margin:0 -60%;transform-origin:top;
-transform:rotateX(38deg);background:conic-gradient(#1d6d8c 25%,#1b2f63 0 50%,#1d6d8c 0 75%,#1b2f63 0)
-50% 0/88px 60px}
 .card,.row,.box,nav a,button{background:var(--panel);border:2px solid;
 border-color:var(--light) var(--dark) var(--dark) var(--light)}
 nav a{flex:1 1 auto;padding:10px 3px;color:var(--soft);text-align:center;text-decoration:none;
@@ -362,8 +358,7 @@ def layout(title: str, body: str, here: str = "", menu: bool = True) -> str:
             f'<meta name="theme-color" content="#322a86">'
             f'<meta name="robots" content="noindex"><title>{escape(title)}</title>'
             f'<style>{STYLE}</style></head><body><div class="cabinet">{BANNER}'
-            f'{f"<nav>{links}</nav>" if menu else ""}<main>{body}</main></div>'
-            f'<div class="floor"></div></body></html>')
+            f'{f"<nav>{links}</nav>" if menu else ""}<main>{body}</main></div></body></html>')
 
 
 def tag(key: str) -> str:
@@ -534,7 +529,8 @@ def signals_page() -> str:
                   'four signals. Hover over a box for the detail, or tap it on a phone.</p>'
                   '<p class="note">The signals were built by testing ideas against several seasons of '
                   'past results. Overall they made a profit in that testing, but that is no guarantee '
-                  'they will in future.</p>'
+                  'they will in future. We review and update the signals from time to time, so that they '
+                  'keep flagging the most suitable games to consider.</p>'
                   f'<div class="boxes">{cards}</div>'
                   '<p class="soft">The number after each league is the shortest over 2.5 odds that '
                   'still count as a pick there. Leagues without a number have no minimum.</p>',
